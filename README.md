@@ -1,51 +1,46 @@
 # Directory Diff and Sync Tool
 
-`diff_sync_dirs.py` compares two directory trees and can optionally synchronize them.
+`diff_sync_dirs.py` compares two directory trees and optionally synchronizes them.
 
-It is designed for local disks, USB disks, NAS shares, SMB/CIFS mounts, and backup folders. It compares relative paths under two roots, detects files that exist only on one side, detects type mismatches, and can copy missing files in one or both directions.
+It is designed for local disks, USB disks, NAS shares, SMB/CIFS and SSHFS mounts, and backup folders. It compares relative paths, detects missing entries, type mismatches and file conflicts, and supports bidirectional and directional synchronization.
 
-The script is intentionally conservative by default: synchronization is a dry-run unless you explicitly add `--apply`.
+**Synchronization is a dry-run by default. Only `--apply` modifies the compared trees.** Hash verification still reads file contents, and its local cache is enabled by default.
 
----
-
-## Files in this package
+## Files and requirements
 
 ```text
-diff_sync_dirs.py      Main command-line tool
-README.md              This documentation
+diff_sync_dirs.py        Main command-line tool
+test_diff_sync_dirs.py   Automated regression tests
+README.md                This documentation
 ```
 
----
-
-## Requirements
-
-Python 3.9 or newer is recommended.
-
-Check your version:
+Python 3.9 or newer; no third-party Python packages required. SSH mode additionally requires an SSH client and Python 3 on the remote host.
 
 ```bash
 python3 --version
-```
-
-Make the script executable:
-
-```bash
 chmod +x diff_sync_dirs.py
+./diff_sync_dirs.py --help
+python3 test_diff_sync_dirs.py
 ```
 
-You can run it either as:
+You can replace `./diff_sync_dirs.py` with `python3 diff_sync_dirs.py` in any example.
+
+## Directory roots and trailing slashes
+
+Both directory arguments always refer to their **contents**, independently of the trailing slash. Unlike `rsync`, a trailing slash does not change the meaning.
+
+All four commands are equivalent:
 
 ```bash
-./diff_sync_dirs.py LEFT_DIR RIGHT_DIR
+./diff_sync_dirs.py /src /dest --sync union
+./diff_sync_dirs.py /src/ /dest --sync union
+./diff_sync_dirs.py /src /dest/ --sync union
+./diff_sync_dirs.py /src/ /dest/ --sync union
 ```
 
-or:
+A file at `/src/photos/a.jpg` maps to `/dest/photos/a.jpg`, never to `/dest/src/photos/a.jpg`.
 
-```bash
-python3 diff_sync_dirs.py LEFT_DIR RIGHT_DIR
-```
-
----
+Both roots must already exist, must be distinct and must not contain one another. Applying changes to the filesystem root `/` is refused. The resolved roots and their mapping are printed at startup unless quiet mode is enabled.
 
 ## Basic comparison
 
@@ -53,31 +48,11 @@ python3 diff_sync_dirs.py LEFT_DIR RIGHT_DIR
 ./diff_sync_dirs.py "/path/to/left" "/path/to/right"
 ```
 
-This prints:
+The output includes entries only on LEFT or RIGHT, type mismatches and conflicting files. Matching relative paths are compared, not the names of the roots.
 
-- entries found only on the left side
-- entries found only on the right side
-- entries with the same relative path but different type
-- files present on both sides but different according to size and modification time
+## Recommended backup workflow
 
-Example:
-
-```text
-Only in /path/to/left
----------------------
-file   photos/a.jpg
-dir    old_album
-
-Only in /path/to/right
-----------------------
-file   photos/b.jpg
-```
-
----
-
-## Recommended practical backup command
-
-For a practical “make both sides contain the same files” workflow, especially when one side is a FAT/VFAT USB disk:
+Start with a dry-run, especially with FAT/VFAT, USB disks or NAS shares:
 
 ```bash
 ./diff_sync_dirs.py "/mnt/source/photos" "/media/user/USB/Photos" \
@@ -85,508 +60,263 @@ For a practical “make both sides contain the same files” workflow, especiall
   --sync union \
   --hash-on-conflict \
   --mtime-tolerance 3660 \
-  --conflict-policy newer \
-  --no-prompt \
-  --apply \
-  --quiet
-```
-
-What it does:
-
-- copies files missing on the right from the left
-- copies files missing on the left from the right
-- treats modification-time differences of up to about one hour as harmless
-- hashes equal-sized files when timestamps differ beyond the tolerance
-- treats files with the same hash as identical content
-- resolves real conflicting files by keeping the newer file
-- asks no questions
-- prints only errors
-
-This is usually the best mode for photo backups on FAT/VFAT, SMB/CIFS, and older external disks where timestamps may be shifted or rounded.
-
----
-
-## Dry-run first
-
-Without `--apply`, sync mode only shows what would happen.
-
-```bash
-./diff_sync_dirs.py "/mnt/source/photos" "/media/user/USB/Photos" \
-  --ignore Thumbs.db \
-  --sync union \
-  --hash-on-conflict \
-  --mtime-tolerance 3660 \
-  --conflict-policy newer \
+  --conflict-policy skip \
+  --hash-workers 4 \
   --no-prompt
 ```
 
-When the dry-run looks correct, add:
+This proposes copying missing entries both ways, compares equal-sized timestamp conflicts by hash, and leaves unresolved content or size conflicts untouched. The example uses a timestamp tolerance of one hour and one minute for filesystems with known clock offsets; use the default of 2 seconds if no such offset is expected.
 
-```bash
---apply
-```
-
----
+Review the operation plan, including the resolved roots, copy directions and byte counts. To execute the reviewed policy, rerun with `--apply`. Use `--conflict-policy newer` only if modification times are trustworthy; a newer timestamp does not necessarily mean newer content.
 
 ## Sync modes
 
-### `--sync union`
-
-Copies missing entries both ways.
+| Option | Behavior |
+|---|---|
+| `--sync union` | Copy missing entries both ways; handle file conflicts using the selected conflict policy; no deletions. |
+| `--sync left-to-right` | Copy missing entries and update conflicting files from LEFT to RIGHT. |
+| `--sync right-to-left` | Copy missing entries and update conflicting files from RIGHT to LEFT. |
+| `--apply` | Actually execute the operations; without it, only plan them. |
 
 ```bash
 ./diff_sync_dirs.py LEFT RIGHT --sync union
-```
-
-Meaning:
-
-```text
-copy entries that exist only on LEFT to RIGHT
-copy entries that exist only on RIGHT to LEFT
-do not delete anything
-```
-
-This is the safest sync mode when merging two backup folders.
-
-### `--sync left-to-right`
-
-Copies from left to right.
-
-```bash
 ./diff_sync_dirs.py LEFT RIGHT --sync left-to-right
-```
-
-Meaning:
-
-```text
-source:      LEFT
-destination: RIGHT
-```
-
-### `--sync right-to-left`
-
-Copies from right to left.
-
-```bash
 ./diff_sync_dirs.py LEFT RIGHT --sync right-to-left
 ```
 
-Meaning:
+### Mirror mode with `--delete`
 
-```text
-source:      RIGHT
-destination: LEFT
-```
-
----
-
-## Mirror mode with `--delete`
-
-`--delete` is allowed only with directional sync.
-
-Example:
+Only available in directional, full-depth sync:
 
 ```bash
 ./diff_sync_dirs.py LEFT RIGHT --sync left-to-right --delete
 ```
 
-This means:
-
-```text
-make RIGHT look like LEFT
-copy missing entries from LEFT to RIGHT
-delete from RIGHT entries that do not exist in LEFT
-```
-
-To actually perform the changes:
-
-```bash
-./diff_sync_dirs.py LEFT RIGHT --sync left-to-right --delete --apply
-```
-
-Be careful: `--delete --apply` really deletes files from the destination.
-
----
+After reviewing the plan, add `--apply` to execute it. Destination-only entries are then deleted. Ignored or unscanned children are not recursively removed: a nonempty directory may cause the operation to fail safely. Type conflicts and their descendants are blocked.
 
 ## Conflict detection
 
-A conflict is a file that exists on both sides with the same relative path but different metadata or different content.
+Default comparison (`--compare metadata`) considers regular files equal when:
 
-By default, two files are considered equal when:
+- their relative paths and sizes match;
+- their modification times differ by at most `--mtime-tolerance` seconds.
 
-```text
-same size
-and modification time differs by no more than --mtime-tolerance seconds
-```
+The default tolerance is 2 seconds. Examples: `--mtime-tolerance 0`, `--mtime-tolerance 2`, `--mtime-tolerance 3660`.
 
-Default tolerance:
+Equal metadata does not prove equal contents. Different-sized files are conflicts regardless of the timestamp tolerance.
 
-```text
-2 seconds
-```
-
-This is useful because some filesystems round timestamps.
-
----
-
-## Hash verification
-
-Use:
+### Fast size-only comparison
 
 ```bash
---hash-on-conflict
+./diff_sync_dirs.py LEFT RIGHT --compare size-only --summary-only
 ```
 
-When two files have the same size but different modification times, the script hashes both files.
+This ignores timestamp differences between equal-sized files. It cannot detect changed content of equal size and is incompatible with hashing or timestamp repair. Prefer it for a quick inventory, not as proof of backup integrity.
 
-Default hash algorithm:
+### Hash verification
 
 ```bash
---hash-alg md5
+./diff_sync_dirs.py LEFT RIGHT --hash-on-conflict --show changed
 ```
 
-MD5 is used here only as a fast file identity check. This is not a security use case.
+`--hash-on-conflict` hashes both files when their sizes match but their timestamps differ beyond the tolerance. Matching hashes are treated as identical content; different hashes are conflicts. Files with matching metadata are not hashed, so this is not a full integrity audit.
 
-You can choose another algorithm:
+`--hash-alg` accepts `md5` (default), `sha1`, `sha256` or `blake2b`. MD5 is intended for ordinary non-adversarial file comparison; use SHA-256 if stronger collision resistance is needed.
+
+Hashing reads entire candidate files, even in a dry-run. When using a mounted NAS, these reads may transfer many GiB over the network.
+
+## Performance, hash cache and progress
+
+The scanner uses `os.scandir()` and obtains metadata without repeated path classification calls. Hashing supports parallel file pairs, a persistent SQLite cache and optional remote execution.
+
+| Option | Meaning |
+|---|---|
+| `--hash-workers N` | Parallel hash pairs (1–64; default 1). Try 2–4 and benchmark your disks/network. |
+| `--hash-cache FILE` | Custom SQLite cache location, outside both compared roots. Requires hashing. |
+| `--no-hash-cache` | Disable persistent cache reads and writes. |
+| `--confirm-hash-over GIB` | Require confirmation above the planned total hash reads, before cache hits; abort if confirmation is unavailable. |
+| `--progress-interval SECONDS` | Progress interval on stderr; default 5; 0 disables progress. |
+| `--no-progress` | Disable periodic progress reporting. |
+
+When hashing is enabled, the default cache is `${XDG_CACHE_HOME:-$HOME/.cache}/diff_sync_dirs/hashes.sqlite`. It is written even during dry-runs. Cache keys include file identity, metadata and hash algorithm; changes in metadata invalidate matching cache entries. Cache reliability depends on accurate filesystem metadata. Use `--no-hash-cache` to force fresh reads.
 
 ```bash
---hash-alg sha256
+./diff_sync_dirs.py LEFT RIGHT --sync union --hash-on-conflict \
+  --hash-workers 4 --progress-interval 5 --conflict-policy skip
 ```
 
-Supported choices are:
+Progress includes scan counts and rates, metadata comparison, hash candidates and expected bytes, cache hits, per-side read rates, an estimated time remaining, and operation planning/execution. The ETA is approximate. Remote hash read statistics describe bytes processed on the remote host, not necessarily network traffic.
 
-```text
-md5
-sha1
-sha256
-blake2b
-```
+Timestamp diagnostics show common modification dates and a histogram of differences for equal-sized files outside tolerance. Clusters of timestamps may indicate a bulk copy that did not preserve original dates.
 
-If hashes match, the file contents are considered identical and no copy is needed.
+### Save results and progress separately
 
-If hashes differ, it is a real conflict.
-
----
-
-## Modification time tolerance
-
-Use:
+Results normally go to stdout; progress and warnings go to stderr.
 
 ```bash
---mtime-tolerance SECONDS
+./diff_sync_dirs.py LEFT RIGHT --sync union > plan.txt
+./diff_sync_dirs.py LEFT RIGHT --sync union > plan.txt 2> progress.log
+./diff_sync_dirs.py LEFT RIGHT --sync union > all.log 2>&1
 ```
 
-Examples:
+## Remote scanning and hashing via SSH
+
+When the NAS supports SSH and Python 3, metadata collection and hashing can run directly on it instead of reading all candidate files over the mount.
 
 ```bash
---mtime-tolerance 2
---mtime-tolerance 3660
---mtime-tolerance 0
+./diff_sync_dirs.py /mnt/usb/Photos /mnt/nas/Photos \
+  --sync union --hash-on-conflict --conflict-policy skip \
+  --right-ssh user@nas \
+  --right-remote-root /volume1/Photos
 ```
 
-For FAT/VFAT USB disks, a one-hour timestamp shift is common due to timezone or daylight-saving handling. In that case:
+| Option | Meaning |
+|---|---|
+| `--right-ssh USER@HOST` | Scan and hash RIGHT on this SSH host. |
+| `--right-remote-root PATH` | Absolute server path corresponding to RIGHT. |
+| `--left-ssh USER@HOST` | Scan and hash LEFT on this SSH host. |
+| `--left-remote-root PATH` | Absolute server path corresponding to LEFT. |
+| `--remote-python PATH` | Remote Python executable (default `python3`). |
+| `--trust-remote-mapping` | Required with `--apply` in SSH mode; explicitly confirms the mapping. |
 
-```bash
---mtime-tolerance 3660
-```
+Each SSH host option requires its matching remote root. SSH uses non-interactive authentication (`BatchMode=yes`), so configure keys and host verification before running. The program opens a persistent SSH connection for remote metadata and hashes. Both local directory arguments must still exist: all actual copies, deletions and timestamp fixes use the mounted filesystem. Verify that each mount and its SSH root represent the same data before allowing changes.
 
-is often the most practical choice.
+SSH processing does not eliminate the cost of actual file transfers in apply mode.
 
----
+## Timestamp repair
 
-## Why not always fix timestamps?
+FAT/VFAT/exFAT and NAS filesystems may round or reinterpret timestamps. A bulk copy that fails to preserve modification times can also produce thousands of false metadata conflicts.
 
-FAT/VFAT stores timestamps differently from Linux filesystems. It may round them or reinterpret them according to local time. As a result, trying to make timestamps exactly equal can cause repeated “differences” even when the file content is identical.
+### Repair timestamps only
 
-For FAT/VFAT backups, the best practical definition of equality is:
-
-```text
-same path
-same size
-same content hash when needed
-timestamp differences tolerated
-```
-
-That is why the recommended command uses:
-
-```bash
---hash-on-conflict --mtime-tolerance 3660
-```
-
-and does not use `--fix-mtime`.
-
----
-
-## Optional timestamp fixing
-
-If you still want to align modification times when hashes prove the content is identical, use:
-
-```bash
---fix-mtime newer
-```
-
-Other options:
-
-```text
---fix-mtime left     copy LEFT mtime to RIGHT
---fix-mtime right    copy RIGHT mtime to LEFT
---fix-mtime newer    use the newer mtime
---fix-mtime none     do nothing
-```
-
-`--fix-mtime` requires:
-
-```bash
---hash-on-conflict
-```
-
-Example:
-
-```bash
-./diff_sync_dirs.py LEFT RIGHT \
-  --sync union \
-  --hash-on-conflict \
-  --fix-mtime newer \
-  --apply
-```
-
-For VFAT disks, this may not produce stable results because the filesystem itself may alter the timestamp.
-
----
-
-## Conflict policies in union mode
-
-Use:
-
-```bash
---conflict-policy POLICY
-```
-
-Available policies:
-
-```text
-ask            ask interactively
-skip           skip conflicting files
-bigger-newer   overwrite only when one side is both larger and newer
-newer          keep the newer file
-larger         keep the larger file
-left           always keep the left file
-right          always keep the right file
-```
-
-Examples:
-
-```bash
---conflict-policy newer
---conflict-policy bigger-newer
---conflict-policy skip
-```
-
-### No prompts
-
-Use:
-
-```bash
---no-prompt
-```
-
-This prevents interactive questions. Unresolved conflicts are skipped unless your conflict policy resolves them automatically.
-
----
-
-## Quiet and verbose modes
-
-### Quiet mode
-
-```bash
---quiet
-```
-
-Prints only errors. Useful for clean backup runs.
-
-### Verbose mode
-
-```bash
---verbose
-```
-
-Prints operations while they happen.
-
-Example:
-
-```bash
-./diff_sync_dirs.py LEFT RIGHT --sync union --apply --verbose
-```
-
----
-
-## Ignore patterns
-
-Ignore a file:
-
-```bash
---ignore Thumbs.db
-```
-
-Ignore more patterns:
-
-```bash
---ignore Thumbs.db --ignore "*.tmp" --ignore ".git" --ignore "__pycache__"
-```
-
-Patterns match both the full relative path and the basename.
-
----
-
-## Show modes
-
-When not synchronizing, use:
-
-```bash
---show all
---show left
---show right
---show type-diff
---show changed
---show hash-equal
-```
-
-Examples:
-
-```bash
-./diff_sync_dirs.py LEFT RIGHT --show left
-./diff_sync_dirs.py LEFT RIGHT --show changed --hash-on-conflict
-./diff_sync_dirs.py LEFT RIGHT --show hash-equal --hash-on-conflict
-```
-
----
-
-## Summary
-
-Show a summary plus details:
-
-```bash
-./diff_sync_dirs.py LEFT RIGHT --summary
-```
-
-Show only the summary:
-
-```bash
-./diff_sync_dirs.py LEFT RIGHT --summary-only
-```
-
----
-
-## Display size and modification time
-
-```bash
-./diff_sync_dirs.py LEFT RIGHT --size --mtime
-```
-
----
-
-## Maximum scan depth
-
-```bash
-./diff_sync_dirs.py LEFT RIGHT --max-depth 2
-```
-
----
-
-## Symbolic links
-
-By default, symbolic links are treated as links.
-
-To follow symlinks to directories:
-
-```bash
---follow-symlinks
-```
-
-The script tracks visited directories to reduce the risk of symlink loops.
-
----
-
-## Exit codes
-
-```text
-0   success
-1   completed with errors
-2   invalid arguments or invalid paths
-130 interrupted by user
-```
-
----
-
-## Safe workflow examples
-
-### Merge two folders without deleting anything
-
-Dry-run:
-
-```bash
-./diff_sync_dirs.py LEFT RIGHT --sync union
-```
-
-Apply:
-
-```bash
-./diff_sync_dirs.py LEFT RIGHT --sync union --apply
-```
-
-### Merge two photo folders on VFAT/SMB without noisy timestamp warnings
+When one side has the original dates and the other side has incorrect dates:
 
 ```bash
 ./diff_sync_dirs.py LEFT RIGHT \
   --ignore Thumbs.db \
+  --fix-mtime-only \
+  --fix-mtime left \
+  --mtime-tolerance 2 \
+  --hash-workers 4 \
+  --no-prompt
+```
+
+This mode automatically enables hashing and plans only timestamp changes for equal-sized files whose hashes match and whose mtimes differ beyond tolerance. Missing files and real content conflicts are left untouched. No copies, overwrites or deletions are performed.
+
+Use `--mtime-tolerance 3660` instead only if differences up to one hour and one minute should deliberately be ignored. Use `--mtime-tolerance 0` to consider every timestamp difference, subject to destination filesystem precision.
+
+After reviewing the plan, rerun the same command with `--apply`. The local cache may reuse hashes from the dry-run.
+
+### Repair while synchronizing
+
+```bash
+./diff_sync_dirs.py LEFT RIGHT --sync union --hash-on-conflict \
+  --fix-mtime left --conflict-policy skip
+```
+
+| Option | Behavior |
+|---|---|
+| `--fix-mtime none` | Do not repair timestamps (default). |
+| `--fix-mtime left` | Copy LEFT mtime to RIGHT for hash-identical candidates. |
+| `--fix-mtime right` | Copy RIGHT mtime to LEFT for hash-identical candidates. |
+| `--fix-mtime newer` | Use the newer mtime for hash-identical candidates. |
+
+Regular sync with `--fix-mtime` requires `--hash-on-conflict`. The selected timestamp direction is explicit, independently of the sync direction. Do not select `newer` if the newer dates are known to be incorrect.
+
+### Verified mtime preservation on copy
+
+Regular file copies use a temporary sibling file, explicitly set the source mtime, and verify size and mtime before replacing the destination. Source and destination are checked again before replacement, followed by final size and mtime verification.
+
+`--copy-mtime-tolerance SECONDS` controls acceptable rounding when copying or fixing a file's mtime (default 2 seconds). It is independent of `--mtime-tolerance`.
+
+```bash
+./diff_sync_dirs.py LEFT RIGHT --sync union --copy-mtime-tolerance 0
+```
+
+A pre-replacement verification failure leaves the existing destination file intact. An error after replacement or during a timestamp fix cannot automatically roll back the completed change. Other metadata is best-effort; directory mtimes and post-copy content hashes are not verified.
+
+## Conflict policies in union mode
+
+| `--conflict-policy` | Behavior |
+|---|---|
+| `ask` | Ask interactively (default). |
+| `skip` | Leave conflicts unchanged. |
+| `bigger-newer` | Update only when one file is both larger and newer beyond tolerance. |
+| `newer` | Keep the newer file if the timestamp difference exceeds tolerance. |
+| `larger` | Keep the larger file. |
+| `left` | Prefer LEFT. |
+| `right` | Prefer RIGHT. |
+
+`--no-prompt` skips unresolved interactive conflicts. `--auto-resolve` is a compatibility alias for `bigger-newer` when the selected policy is `ask`.
+
+### Protection against shrinking files
+
+By default, an update that would replace a larger file with a smaller one is blocked, even in directional mode or with an automatic conflict policy. Review any `SHRINK BLOCKED` warning manually.
+
+`--allow-shrink` explicitly permits such updates. A larger file is not necessarily better, so this is a precaution rather than proof of file integrity.
+
+## Mount and path safety
+
+Use required mountpoint checks to avoid accidentally writing into an ordinary directory when a USB or NAS mount is absent.
+
+```bash
+findmnt -T /mnt/usb/Photos
+findmnt -T /mnt/nas/Photos
+
+./diff_sync_dirs.py /mnt/usb/Photos /mnt/nas/Photos \
   --sync union \
-  --hash-on-conflict \
-  --mtime-tolerance 3660 \
-  --conflict-policy newer \
-  --no-prompt \
-  --apply \
-  --quiet
+  --require-left-mount /mnt/usb \
+  --require-right-mount /mnt/nas
 ```
 
-### Mirror left to right
+`--require-left-mount` and `--require-right-mount` must name actual mounted ancestors of the respective roots (or the roots themselves). Adapt the example to your real mountpoints.
 
-Dry-run:
+The tool also checks root identities before applying operations, rejects unsafe relative paths and symlink ancestors, and blocks type conflicts including descendants. It stops on scan/hash errors rather than applying a plan based on incomplete information.
+
+By default, symlinks are treated as links. `--follow-symlinks` can be used for comparison; visited directories are tracked to prevent cycles. It is not allowed with `--apply`.
+
+These checks are not a substitute for backups. Synchronization is not a global transaction: earlier completed operations remain in effect after a failure. Avoid concurrent modifications to both trees during synchronization.
+
+## Other options
+
+| Option | Meaning |
+|---|---|
+| `--ignore PATTERN` | Ignore a glob matching the relative path or basename; repeat as needed. |
+| `--max-depth N` | Limit scan depth; incompatible with `--delete`. |
+| `--show all/left/right/type-diff/changed/hash-equal` | Select comparison output without sync. |
+| `--summary` | Include a numeric summary. |
+| `--summary-only` | Show only the summary in comparison mode. |
+| `--size` | Display file sizes in comparison listings. |
+| `--mtime` | Display modification times in comparison listings. |
+| `--verbose`, `-v` | Show individual hash results and operations during apply. |
+| `--quiet`, `-q` | Suppress normal output and progress; warnings and errors may still appear. |
+| `--help`, `-h` | Show all command-line options. |
+
+Examples:
 
 ```bash
-./diff_sync_dirs.py LEFT RIGHT --sync left-to-right --delete
+./diff_sync_dirs.py LEFT RIGHT --ignore Thumbs.db --ignore '*.tmp'
+./diff_sync_dirs.py LEFT RIGHT --show left
+./diff_sync_dirs.py LEFT RIGHT --show hash-equal --hash-on-conflict
+./diff_sync_dirs.py LEFT RIGHT --summary-only
+./diff_sync_dirs.py LEFT RIGHT --size --mtime --max-depth 2
 ```
 
-Apply:
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Successful run; differences or skipped conflicts may still exist. |
+| `1` | Runtime error, failed safety check or aborted operation. Earlier operations may have completed. |
+| `2` | Invalid arguments or directory paths. |
+| `130` | Interrupted by the user. |
+
+## Regression tests
+
+Run the test suite from the directory containing both Python files:
 
 ```bash
-./diff_sync_dirs.py LEFT RIGHT --sync left-to-right --delete --apply
+python3 test_diff_sync_dirs.py
 ```
 
-### See real changed files only
-
-```bash
-./diff_sync_dirs.py LEFT RIGHT --show changed --hash-on-conflict
-```
-
----
-
-## Important notes
-
-The script compares relative paths. For example:
-
-```text
-LEFT/photos/a.jpg
-RIGHT/photos/a.jpg
-```
-
-are considered the same path because both are:
-
-```text
-photos/a.jpg
-```
-
-In union mode, the script does not delete anything.
-
-In directional mode with `--delete`, destination-only entries are deleted when `--apply` is provided.
-
-For FAT/VFAT/exFAT/SMB/CIFS volumes, exact timestamp equality may not be reliable. Use hash verification and a reasonable modification-time tolerance instead.
+Tests cover trailing slash combinations, actual copies, mtime-only repair, parallel hashing, cache reuse/invalidation, size-only mode, shrinking protection, root and mount guards, symlink/type conflicts, ignored children, timestamp failures and simulated SSH. Real NAS filesystem behavior and SSH connectivity should be tested separately using disposable directories before production use.

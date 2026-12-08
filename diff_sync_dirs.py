@@ -11,10 +11,14 @@ according to a selected policy.
 
 Default behavior is safe: synchronization runs in dry-run mode unless --apply is
 provided. Optional SSH scanning/hashing and persistent hash cache; progress is
-reported to stderr. Cache writes are explicitly opt-in, even during dry-run.
+reported to stderr. Hash cache is enabled by default when hashing; use --no-hash-cache to disable.
+Both roots always denote their CONTENTS, regardless of a trailing slash.
 """
 
 import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import tempfile
 import fnmatch
 import hashlib
 import inspect
@@ -189,11 +193,13 @@ class Progress:
         if total is not None:
             msg += f"/{total:,}" + (f" ({count/total:.1%})" if total else "")
         msg += f" | {elapsed:.1f}s | {count/elapsed:.1f} items/s"
-        if self.hash_stats is not None:
-            read, cached, planned, hits = self.hash_stats
+        hash_stats = self.hash_stats
+        if hash_stats is not None:
+            read, cached, planned, hits, left_read, right_read = hash_stats
             msg += (f" | read {human_bytes(read)} | cache {hits:,} hits / {human_bytes(cached)}"
                     f" | covered {human_bytes(read+cached)} / {human_bytes(planned)}"
-                    f" | read rate {human_bytes(read/elapsed)}/s")
+                    f" | read rate {human_bytes(read/elapsed)}/s"
+                    f" | LEFT {human_bytes(left_read/elapsed)}/s | RIGHT {human_bytes(right_read/elapsed)}/s")
             if read + cached and read + cached < planned:
                 msg += f" | ETA ~{(planned-read-cached)*elapsed/(read+cached):.0f}s"
         if self.current:
@@ -334,6 +340,7 @@ def remote_worker():
 class Remote:
     def __init__(self, host, root, python):
         self.host, self.root = host, root
+        self.lock = threading.Lock()
         code = "import os, sys, json, time, stat, fnmatch, hashlib\nfrom typing import List\n"
         code += "\n".join(inspect.getsource(f) for f in
                           (should_ignore, stat_signature, iter_scan, hash_file, remote_worker))
@@ -396,6 +403,10 @@ class Remote:
                 raise OSError("Unexpected SSH scan response")
 
     def hash(self, entry, alg, on_bytes):
+        with self.lock:
+            return self._hash(entry, alg, on_bytes)
+
+    def _hash(self, entry, alg, on_bytes):
         for msg in self.request("hash", self.root, entry.rel, alg, entry.signature):
             if msg[0] == "bytes":
                 on_bytes(msg[1])
@@ -409,7 +420,8 @@ class Remote:
 class HashCache:
     """Explicitly enabled SQLite cache; keyed by path and full stat signature."""
     def __init__(self, path):
-        self.db = sqlite3.connect(path, timeout=30)
+        self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+        self.lock = threading.Lock()
         self.db.execute("CREATE TABLE IF NOT EXISTS hashes_v1 ("
                         "identity TEXT NOT NULL, rel TEXT NOT NULL, alg TEXT NOT NULL, "
                         "signature TEXT NOT NULL, digest TEXT NOT NULL, "
@@ -428,12 +440,20 @@ class HashCache:
             self.db.close()
 
     def get(self, identity, entry, alg):
+        with self.lock:
+            return self._get(identity, entry, alg)
+
+    def _get(self, identity, entry, alg):
         row = self.db.execute("SELECT digest FROM hashes_v1 WHERE identity=? AND rel=? "
                               "AND alg=? AND signature=?",
                               (identity, json.dumps(entry.rel), alg, json.dumps(entry.signature))).fetchone()
         return row[0] if row else None
 
     def put(self, identity, entry, alg, digest):
+        with self.lock:
+            self._put(identity, entry, alg, digest)
+
+    def _put(self, identity, entry, alg, digest):
         self.db.execute("INSERT OR REPLACE INTO hashes_v1 VALUES (?,?,?,?,?)",
                         (identity, json.dumps(entry.rel), alg, json.dumps(entry.signature), digest))
         self.pending += 1
@@ -513,11 +533,11 @@ def decide_by_policy(conflict: FileConflict, policy: str, tolerance_seconds: flo
 
 
 def analyze_common_files(left_root, right_root, left_entries, right_entries,
-                         tolerance_seconds, hash_on_conflict, hash_alg, verbose,
-                         quiet, progress, cache=None, left_remote=None, right_remote=None):
-    conflicts = []
-    equal_hash_mtime_diff = []
-    candidates = []
+                         args, progress, cache=None, left_remote=None, right_remote=None):
+    conflicts, equal_hash_mtime_diff, candidates = [], [], []
+    tolerance_seconds, hash_alg = args.mtime_tolerance, args.hash_alg
+    days = Counter()
+    deltas = Counter()
     common = sorted(left_entries.keys() & right_entries.keys())
     progress.begin("Compare metadata", len(common))
     for rel in common:
@@ -528,56 +548,99 @@ def analyze_common_files(left_root, right_root, left_entries, right_entries,
             continue
         if same_file_metadata(left, right, tolerance_seconds):
             continue
-        if hash_on_conflict and left.size is not None and left.size == right.size:
-            candidates.append((rel, left, right))
-        else:
-            proposal, reason = propose_bigger_newer(left, right, tolerance_seconds)
-            conflicts.append(FileConflict(rel, left, right, proposal, reason))
+        if left.size is not None and left.size == right.size:
+            if left.mtime_ns is not None and right.mtime_ns is not None:
+                ld = datetime.fromtimestamp(left.mtime_ns / 1e9).date().isoformat()
+                rd = datetime.fromtimestamp(right.mtime_ns / 1e9).date().isoformat()
+                days["LEFT", ld] += 1
+                days["RIGHT", rd] += 1
+                delta = (right.mtime_ns-left.mtime_ns)/1e9
+                magnitude = abs(delta)
+                bucket = ("<=2h" if magnitude <= 7200 else "<=1d" if magnitude <= 86400
+                          else "<=30d" if magnitude <= 30*86400 else ">30d")
+                deltas["RIGHT newer" if delta > 0 else "LEFT newer", bucket] += 1
+            if args.compare == "size-only":
+                continue
+            if args.hash_on_conflict:
+                candidates.append((rel, left, right))
+                continue
+        proposal, reason = propose_bigger_newer(left, right, tolerance_seconds)
+        conflicts.append(FileConflict(rel, left, right, proposal, reason))
     progress.finish()
-
+    if days and not args.quiet:
+        eprint("Mtime diagnostics (same size, outside tolerance; dates in client timezone):")
+        for side in ("LEFT", "RIGHT"):
+            top = [(day, n) for (which, day), n in days.most_common() if which == side]
+            eprint(f"  {side} top dates: " + ", ".join(f"{day}: {n:,}" for day, n in top[:8]))
+            total = sum(n for _, n in top)
+            if top and top[0][1] >= 10 and top[0][1]/total >= .5:
+                eprint(f"  WARNING: {side} {top[0][1]:,}/{total:,} timestamps on {top[0][0]}; possible bulk copy")
+        eprint("  Delta histogram: " + ", ".join(f"{side} {bucket}: {n:,}" for (side,bucket),n in sorted(deltas.items())))
     planned = sum(2 * left.size for _, left, _ in candidates)
-    if hash_on_conflict and not quiet and progress.enabled:
+    if args.hash_on_conflict and not args.quiet:
         eprint(f"Hash candidates: {len(candidates):,} pairs; up to {human_bytes(planned)} total reads "
-               f"({human_bytes(planned//2)} per side, before cache hits).", flush=True)
+               f"({human_bytes(planned//2)} per side, before cache hits). Workers: {args.hash_workers}", flush=True)
+    if args.confirm_hash_over is not None and planned > args.confirm_hash_over * 1024**3:
+        if args.no_prompt or not sys.stdin.isatty():
+            raise ValueError("Hash budget exceeds --confirm-hash-over; cannot confirm non-interactively")
+        eprint("Proceed with hash verification? [y/N] ", end="", flush=True)
+        if input().strip().lower() not in ("y", "yes"):
+            raise ValueError("Hash verification cancelled; no sync writes performed")
     progress.begin("Hash verification", len(candidates))
-    stats = [0, 0, planned, 0]  # bytes read, bytes cached, target bytes, cache hits
+    stats = [0, 0, planned, 0, 0, 0]  # read, cached, planned, hits, left read, right read
     progress.hash_stats = tuple(stats)
-
-    def on_bytes(n):
-        stats[0] += n
-        progress.hash_stats = tuple(stats)
-
+    lock = threading.Lock()
+    cancelled = threading.Event()
     def digest(root, entry, remote, side):
-        progress.current = f"{side}: {entry.rel}"
+        if cancelled.is_set():
+            raise OSError("Hash verification cancelled")
+        with lock:
+            progress.current = f"{side}: {entry.rel}"
         identity = json.dumps(["ssh", remote.host, remote.root] if remote else ["local", str(root)])
         if cache is not None and entry.signature is not None:
             value = cache.get(identity, entry, hash_alg)
             if value is not None:
-                stats[1] += entry.size
-                stats[3] += 1
-                progress.hash_stats = tuple(stats)
+                with lock:
+                    stats[1] += entry.size
+                    stats[3] += 1
+                    progress.hash_stats = tuple(stats)
                 return value
-        if remote:
-            value = remote.hash(entry, hash_alg, on_bytes)
-        else:
-            value = hash_file(root / entry.rel, hash_alg, entry.signature, on_bytes)
-        if cache is not None and entry.signature is not None:
+        def on_bytes(n):
+            if cancelled.is_set() and not remote:
+                raise OSError("Hash verification cancelled")
+            with lock:
+                stats[0] += n
+                stats[4 if side == "LEFT" else 5] += n
+                progress.hash_stats = tuple(stats)
+        value = (remote.hash(entry, hash_alg, on_bytes) if remote else
+                 hash_file(root / entry.rel, hash_alg, entry.signature, on_bytes))
+        if cache is not None and entry.signature is not None and not cancelled.is_set():
             cache.put(identity, entry, hash_alg, value)
         return value
-
-    for rel, left, right in candidates:
-        if verbose and not quiet:
-            print(f"HASH {rel}", flush=True)
-        # Do not silently turn an I/O/hash failure into a sync overwrite.
-        left_hash = digest(left_root, left, left_remote, "LEFT")
-        right_hash = digest(right_root, right, right_remote, "RIGHT")
-        if left_hash == right_hash:
-            equal_hash_mtime_diff.append(EqualHashMtimeDiff(rel, left, right, left_hash, hash_alg))
-            if verbose and not quiet:
-                print(f"HASH OK {rel}: same content, different modification time", flush=True)
-        else:
-            conflicts.append(FileConflict(rel, left, right, None, f"same size but different {hash_alg} hash"))
-        progress.count += 1
+    def verify(pair):
+        rel, left, right = pair
+        return (pair, digest(left_root, left, left_remote, "LEFT"),
+                digest(right_root, right, right_remote, "RIGHT"))
+    # Bounded batches prevent a very large pending queue and allow cancellation.
+    pool = ThreadPoolExecutor(max_workers=args.hash_workers)
+    try:
+        for start in range(0, len(candidates), args.hash_workers * 4):
+            for (rel,left,right), lh,rh in pool.map(verify, candidates[start:start+args.hash_workers*4]):
+                if lh == rh:
+                    equal_hash_mtime_diff.append(EqualHashMtimeDiff(rel,left,right,lh,hash_alg))
+                    if args.verbose and not args.quiet:
+                        print(f"HASH OK {rel}: same content, different modification time", flush=True)
+                else:
+                    proposal, _ = propose_bigger_newer(left,right,tolerance_seconds)
+                    conflicts.append(FileConflict(rel,left,right,proposal,f"same size but different {hash_alg} hash"))
+                    if args.verbose and not args.quiet:
+                        print(f"HASH DIFFERENT {rel}", flush=True)
+                progress.count += 1
+    except BaseException:
+        cancelled.set()
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
     progress.finish()
     conflicts.sort(key=lambda c: c.rel)
     return conflicts, equal_hash_mtime_diff
@@ -643,288 +706,195 @@ def print_equal_hash_mtime_diff(items: List[EqualHashMtimeDiff]) -> None:
         print(f"       {item.hash_alg}={item.hash_value}")
 
 
-def copy_file(src: Path, dst: Path, verbose: bool, quiet: bool) -> None:
-    """
-    Copy a file, preserving metadata when the target filesystem supports it.
-
-    Some filesystems or mounts, especially FAT/VFAT/SMB variants, can reject
-    precise metadata updates. In that case, the content is still copied.
-    """
-    dst.parent.mkdir(parents=True, exist_ok=True)
-
-    try:
-        shutil.copy2(src, dst)
-    except OSError as first_error:
-        if verbose and not quiet:
-            eprint(f"Warning: copy2 failed for {src} -> {dst}: {first_error}")
-
-        shutil.copyfile(src, dst)
-
-        try:
-            shutil.copystat(src, dst)
-        except OSError as second_error:
-            if verbose and not quiet:
-                eprint(f"Warning: metadata could not be copied for {dst}: {second_error}")
+# Operations are planned in relative-path space; roots are never copied as entries.
+@dataclass
+class Operation:
+    action: str
+    rel: str
+    src_side: Optional[str] = None
+    dst_side: Optional[str] = None
+    src: Optional[Entry] = None
+    dst: Optional[Entry] = None
+    reason: str = ""
 
 
-def copy_entry(
-    src_root: Path,
-    dst_root: Path,
-    entry: Entry,
-    dry_run: bool,
-    verbose: bool,
-    quiet: bool,
-    counters: Counters,
-    label: str = "COPY",
-) -> None:
-    src = src_root / entry.rel
-    dst = dst_root / entry.rel
-
-    if (dry_run or verbose) and not quiet:
-        prefix = f"WOULD {label}" if dry_run else label
-        print(f"{prefix} {src} -> {dst}", flush=True)
-
-    if dry_run:
-        return
-
-    try:
-        if entry.kind == "dir":
-            dst.mkdir(parents=True, exist_ok=True)
-            counters.copied += 1
-        elif entry.kind == "file":
-            copy_file(src, dst, verbose, quiet)
-
-            if label == "UPDATE":
-                counters.updated += 1
-            else:
-                counters.copied += 1
-        elif entry.kind == "link":
-            dst.parent.mkdir(parents=True, exist_ok=True)
-
-            if dst.exists() or dst.is_symlink():
-                counters.skipped += 1
-                return
-
-            target = os.readlink(src)
-            os.symlink(target, dst)
-            counters.copied += 1
-        else:
-            if not quiet:
-                eprint(f"SKIP unsupported entry type: {src}")
-            counters.skipped += 1
-    except OSError as exc:
-        eprint(f"ERROR copying {src} -> {dst}: {exc}")
-        counters.errors += 1
+def sort_for_copy(items):
+    return sorted(items, key=lambda e: (e.rel.count("/"), e.kind != "dir", e.rel))
 
 
-def set_mtime(path: Path, mtime_ns: int) -> None:
-    """Preserve access time while changing only modification time."""
-    st = path.stat()
-    os.utime(path, ns=(st.st_atime_ns, mtime_ns))
-
-
-def touch_equal_hash_mtime(
-    item: EqualHashMtimeDiff,
-    left_root: Path,
-    right_root: Path,
-    mode: str,
-    dry_run: bool,
-    verbose: bool,
-    quiet: bool,
-    counters: Counters,
-) -> None:
-    """
-    Align modification times for files proven equal by hash.
-
-    This is optional. It is usually not recommended for VFAT/FAT32 volumes because
-    their timestamp handling can be coarse or timezone-dependent.
-    """
-    left_path = left_root / item.rel
-    right_path = right_root / item.rel
-
-    if item.left.mtime_ns is None or item.right.mtime_ns is None:
-        counters.skipped += 1
-        return
-
-    if mode == "newer":
-        if item.left.mtime_ns >= item.right.mtime_ns:
-            target = right_path
-            new_mtime_ns = item.left.mtime_ns
-            direction = "LEFT mtime -> RIGHT"
-        else:
-            target = left_path
-            new_mtime_ns = item.right.mtime_ns
-            direction = "RIGHT mtime -> LEFT"
-    elif mode == "left":
-        target = right_path
-        new_mtime_ns = item.left.mtime_ns
-        direction = "LEFT mtime -> RIGHT"
-    elif mode == "right":
-        target = left_path
-        new_mtime_ns = item.right.mtime_ns
-        direction = "RIGHT mtime -> LEFT"
-    else:
-        counters.skipped += 1
-        return
-
-    if (dry_run or verbose) and not quiet:
-        prefix = "WOULD TOUCH" if dry_run else "TOUCH"
-        print(f"{prefix} {target} ({direction})", flush=True)
-
-    if dry_run:
-        return
-
-    try:
-        set_mtime(target, new_mtime_ns)
-        counters.touched += 1
-    except OSError as exc:
-        if verbose and not quiet:
-            eprint(f"ERROR updating modification time for {target}: {exc}")
-        counters.errors += 1
-
-
-def remove_entry(root: Path, entry: Entry, dry_run: bool, verbose: bool, quiet: bool, counters: Counters) -> None:
-    target = root / entry.rel
-
-    if (dry_run or verbose) and not quiet:
-        prefix = "WOULD DELETE" if dry_run else "DELETE"
-        print(f"{prefix} {target}", flush=True)
-
-    if dry_run:
-        return
-
-    try:
-        if target.is_symlink() or target.is_file():
-            target.unlink(missing_ok=True)
-        elif target.is_dir():
-            shutil.rmtree(target)
-        else:
-            target.unlink(missing_ok=True)
-
-        counters.deleted += 1
-    except OSError as exc:
-        eprint(f"ERROR deleting {target}: {exc}")
-        counters.errors += 1
-
-
-def sort_for_copy(items: List[Entry]) -> List[Entry]:
-    """Create parent directories before their children."""
-    return sorted(items, key=lambda e: (e.rel.count("/"), 0 if e.kind == "dir" else 1, e.rel))
-
-
-def sort_for_delete(items: List[Entry]) -> List[Entry]:
-    """Delete children before parent directories."""
+def sort_for_delete(items):
     return sorted(items, key=lambda e: (e.rel.count("/"), e.rel), reverse=True)
 
 
-def print_conflict_to_stderr(conflict: FileConflict) -> None:
-    eprint()
-    eprint(f"File conflict: {conflict.rel}")
-    eprint(f"  LEFT  size={fmt_size(conflict.left.size)} mtime={fmt_mtime(conflict.left.mtime_ns)}")
-    eprint(f"  RIGHT size={fmt_size(conflict.right.size)} mtime={fmt_mtime(conflict.right.mtime_ns)}")
-
-    if conflict.proposal == "left-to-right":
-        eprint(f"  Suggestion: LEFT -> RIGHT, because {conflict.reason}.")
-    elif conflict.proposal == "right-to-left":
-        eprint(f"  Suggestion: RIGHT -> LEFT, because {conflict.reason}.")
-    else:
-        eprint(f"  No automatic suggestion: {conflict.reason}.")
-
-
-def ask_conflict_decision(conflict: FileConflict, no_prompt: bool) -> str:
-    """Ask the user how to resolve a conflict unless prompting is disabled."""
+def ask_conflict_decision(conflict, no_prompt):
     if no_prompt or not sys.stdin.isatty():
         return "skip"
-
-    print_conflict_to_stderr(conflict)
-
+    eprint(f"CONFLICT {conflict.rel!r}: LEFT {conflict.left.size} B / RIGHT {conflict.right.size} B")
     while True:
-        eprint("  Choose: [l] LEFT -> RIGHT, [r] RIGHT -> LEFT, [s] skip, [q] quit")
-        choice = input("> ").strip().lower()
-
-        if choice in ("l", "left"):
-            return "left-to-right"
-        if choice in ("r", "right"):
-            return "right-to-left"
-        if choice in ("s", "skip", ""):
-            return "skip"
-        if choice in ("q", "quit", "exit"):
-            return "quit"
-
-        eprint("Invalid choice.")
+        eprint("Choose [l] LEFT -> RIGHT, [r] RIGHT -> LEFT, [s] skip, [q] quit: ", end="", flush=True)
+        choice = input().strip().lower()
+        if choice in ("l", "left"): return "left-to-right"
+        if choice in ("r", "right"): return "right-to-left"
+        if choice in ("s", "skip", ""): return "skip"
+        if choice in ("q", "quit"): raise KeyboardInterrupt
 
 
-def handle_union_conflicts(
-    conflicts: List[FileConflict],
-    left_root: Path,
-    right_root: Path,
-    apply: bool,
-    verbose: bool,
-    quiet: bool,
-    conflict_policy: str,
-    mtime_tolerance: float,
-    no_prompt: bool,
-    counters: Counters,
-    progress: Progress,
-) -> None:
-    """Resolve conflicts in union mode using the selected policy."""
-    dry_run = not apply
-
-    for conflict in progress.items(conflicts):
-        if dry_run:
-            if not quiet:
-                print()
-                print(f"CONFLICT {conflict.rel}")
-                print(f"  LEFT  size={fmt_size(conflict.left.size)} mtime={fmt_mtime(conflict.left.mtime_ns)}")
-                print(f"  RIGHT size={fmt_size(conflict.right.size)} mtime={fmt_mtime(conflict.right.mtime_ns)}")
-
-                policy_decision = decide_by_policy(conflict, conflict_policy, mtime_tolerance)
-
-                if policy_decision == "left-to-right":
-                    print(f"  WOULD UPDATE RIGHT with LEFT ({conflict.reason})")
-                elif policy_decision == "right-to-left":
-                    print(f"  WOULD UPDATE LEFT with RIGHT ({conflict.reason})")
-                elif policy_decision == "skip":
-                    print(f"  WOULD SKIP ({conflict.reason})")
-                else:
-                    print(f"  WOULD ASK ({conflict.reason})")
-            continue
-
-        decision = decide_by_policy(conflict, conflict_policy, mtime_tolerance)
-
-        if decision == "ask":
-            decision = ask_conflict_decision(conflict, no_prompt)
-
-        if decision == "quit":
-            raise KeyboardInterrupt
-
-        if decision == "left-to-right":
-            copy_entry(left_root, right_root, conflict.left, False, verbose, quiet, counters, label="UPDATE")
-        elif decision == "right-to-left":
-            copy_entry(right_root, left_root, conflict.right, False, verbose, quiet, counters, label="UPDATE")
+def build_plan(args, only_left, only_right, conflicts, equal, type_diff):
+    ops = []
+    blocked = {rel for rel, _, _ in type_diff}
+    def is_blocked(rel):
+        parts = rel.split("/")
+        return any("/".join(parts[:i]) in blocked for i in range(1,len(parts)+1))
+    def add(action, side, entry, dest=None, reason=""):
+        other = "right" if side == "left" else "left"
+        if is_blocked(entry.rel):
+            ops.append(Operation("SKIP", entry.rel, reason="type conflict at path or ancestor"))
+        elif action in ("COPY", "UPDATE") and entry.kind not in ("file", "dir", "link"):
+            ops.append(Operation("SKIP", entry.rel, reason="unsupported entry type"))
+        elif action == "UPDATE" and dest.size > entry.size and not args.allow_shrink:
+            ops.append(Operation("SKIP", entry.rel, reason=f"SHRINK BLOCKED: {dest.size} -> {entry.size} bytes; use --allow-shrink to override"))
         else:
-            counters.skipped += 1
-            if verbose and not quiet:
-                print(f"SKIP {conflict.rel}", flush=True)
+            ops.append(Operation(action,entry.rel,side,other,entry,dest,reason))
+    if not args.fix_mtime_only:
+        for side, entries in (("left",only_left),("right",only_right)):
+            if args.sync in ("union", "left-to-right" if side=="left" else "right-to-left"):
+                for entry in sort_for_copy(entries): add("COPY",side,entry)
+        for c in conflicts:
+            if args.sync == "union":
+                decision = decide_by_policy(c,args.conflict_policy,args.mtime_tolerance)
+                if decision == "ask":
+                    decision = (ask_conflict_decision(c,args.no_prompt) if args.apply else
+                                "skip" if args.no_prompt or not sys.stdin.isatty() else "ask")
+            else:
+                decision = args.sync
+            if decision in ("left-to-right","right-to-left"):
+                side = decision.split("-")[0]
+                add("UPDATE",side,c.left if side=="left" else c.right,
+                    c.right if side=="left" else c.left,c.reason)
+            else:
+                ops.append(Operation("ASK" if decision=="ask" else "SKIP",c.rel,reason=c.reason))
+    if args.fix_mtime != "none":
+        for item in equal:
+            side = ("left" if item.left.mtime_ns >= item.right.mtime_ns else "right") if args.fix_mtime=="newer" else args.fix_mtime
+            add("TOUCH",side,item.left if side=="left" else item.right,
+                item.right if side=="left" else item.left,"identical content hash")
+    if not args.fix_mtime_only and args.delete:
+        side = "right" if args.sync == "left-to-right" else "left"
+        for entry in sort_for_delete(only_right if side=="right" else only_left):
+            if is_blocked(entry.rel):
+                ops.append(Operation("SKIP",entry.rel,reason="type conflict at path or ancestor"))
+            else:
+                ops.append(Operation("DELETE",entry.rel,dst_side=side,dst=entry))
+    return ops
 
 
-def handle_directional_conflicts(
-    conflicts: List[FileConflict],
-    src_root: Path,
-    dst_root: Path,
-    source_side: str,
-    apply: bool,
-    verbose: bool,
-    quiet: bool,
-    counters: Counters,
-    progress: Progress,
-) -> None:
-    """In directional sync, source always overwrites destination conflicts."""
-    dry_run = not apply
+def checked_path(root, rel):
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise OSError(f"Unsafe relative path: {rel!r}")
+    if root.resolve(strict=True) != root or not root.is_dir():
+        raise OSError(f"Root changed: {root}")
+    current = root
+    for part in parts[:-1]:
+        current = current / part
+        st = current.lstat()
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"Unsafe non-directory/symlink ancestor: {current}")
+    return root.joinpath(*parts)
 
-    for conflict in progress.items(conflicts):
-        entry = conflict.left if source_side == "left" else conflict.right
-        copy_entry(src_root, dst_root, entry, dry_run, verbose, quiet, counters, label="UPDATE")
+
+def verify_entry(path, entry, remote=False):
+    st = path.lstat()
+    kind = ("link" if stat.S_ISLNK(st.st_mode) else "dir" if stat.S_ISDIR(st.st_mode)
+            else "file" if stat.S_ISREG(st.st_mode) else "other")
+    if kind != entry.kind:
+        raise OSError(f"Entry type changed since scan: {path}")
+    if kind == "file":
+        if remote:
+            # SSH and mounted views may expose different inode/device/ctime values.
+            if st.st_size != entry.size or st.st_mtime_ns != entry.mtime_ns:
+                raise OSError(f"Mounted and SSH metadata disagree: {path}")
+        elif stat_signature(st) != entry.signature:
+            raise OSError(f"File changed since scan: {path}")
+    return st
+
+
+def verify_absent(path):
+    try: path.lstat()
+    except FileNotFoundError: return
+    raise OSError(f"Destination appeared since scan: {path}")
+
+
+def verify_mtime(path, expected, tolerance):
+    st = path.stat()
+    if abs(st.st_mtime_ns - expected) > int(tolerance*1e9):
+        raise OSError(f"MTIME NOT PRESERVED: {path}: expected {expected}, got {st.st_mtime_ns}")
+    return st
+
+
+def copy_file_checked(src, dst, op, args, remote_src, remote_dst):
+    # Copy to a sibling temporary file and verify before replacing the destination.
+    # Never retry a failed metadata copy by copying directly over the original.
+    before = verify_entry(src,op.src,remote_src)
+    fd, name = tempfile.mkstemp(prefix=".diff-sync-", dir=dst.parent)
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        shutil.copyfile(src,tmp)
+        try:
+            shutil.copystat(src,tmp)
+        except OSError as exc:
+            eprint(f"WARNING: other metadata could not be copied: {src}: {exc}")
+        # Explicitly set and verify mtime even if copystat failed or silently rounded it.
+        os.utime(tmp, ns=(before.st_atime_ns,before.st_mtime_ns))
+        st = verify_mtime(tmp,before.st_mtime_ns,args.copy_mtime_tolerance)
+        if st.st_size != before.st_size:
+            raise OSError(f"Copied size mismatch: {tmp}")
+        verify_entry(src,op.src,remote_src)
+        if op.dst: verify_entry(dst,op.dst,remote_dst)
+        else: verify_absent(dst)
+        os.replace(tmp,dst)
+        verify_mtime(dst,before.st_mtime_ns,args.copy_mtime_tolerance)
+        if dst.stat().st_size != before.st_size:
+            raise OSError(f"Final copied size mismatch: {dst}")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def execute_operation(op, roots, remotes, args):
+    if op.action in ("SKIP","ASK"): return
+    dst = checked_path(roots[op.dst_side],op.rel)
+    if op.action == "DELETE":
+        verify_entry(dst,op.dst,remotes[op.dst_side])
+        # Never recursively delete unseen/ignored children.
+        if op.dst.kind == "dir": dst.rmdir()
+        else: dst.unlink()
+        return
+    src = checked_path(roots[op.src_side],op.rel)
+    before = verify_entry(src,op.src,remotes[op.src_side])
+    if op.dst: verify_entry(dst,op.dst,remotes[op.dst_side])
+    else: verify_absent(dst)
+    if op.action == "TOUCH":
+        st = dst.lstat()
+        os.utime(dst, ns=(st.st_atime_ns,before.st_mtime_ns), follow_symlinks=False)
+        verify_mtime(dst,before.st_mtime_ns,args.copy_mtime_tolerance)
+    elif op.src.kind == "dir":
+        dst.mkdir()
+    elif op.src.kind == "link":
+        dst.symlink_to(os.readlink(src))
+    else:
+        copy_file_checked(src,dst,op,args,remotes[op.src_side],remotes[op.dst_side])
+
+
+def print_operation(op, roots, dry_run):
+    prefix = "WOULD " if dry_run else ""
+    if op.action in ("SKIP","ASK"):
+        print(f"{prefix}{op.action} {op.rel!r} ({op.reason})",flush=True)
+    elif op.action == "DELETE":
+        print(f"{prefix}DELETE {roots[op.dst_side]/op.rel}",flush=True)
+    else:
+        print(f"{prefix}{op.action} {roots[op.src_side]/op.rel} -> {roots[op.dst_side]/op.rel}"
+              + (f" ({op.reason})" if op.reason else ""),flush=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -932,8 +902,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Compare two directory trees and optionally synchronize them."
     )
 
-    parser.add_argument("left", help="Left directory")
-    parser.add_argument("right", help="Right directory")
+    parser.add_argument("left", help="Left directory contents (trailing slash has no effect)")
+    parser.add_argument("right", help="Right directory contents (trailing slash has no effect)")
 
     parser.add_argument(
         "--show",
@@ -1028,8 +998,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--progress-interval", type=float, default=5.0,
                         help="Progress interval in seconds on stderr (0 disables it)")
     parser.add_argument("--no-progress", action="store_true", help="Disable progress messages")
-    parser.add_argument("--hash-cache", metavar="SQLITE_FILE",
-                        help="Optional persistent hash cache outside both trees (also written in dry-run)")
+    cache_options = parser.add_mutually_exclusive_group()
+    cache_options.add_argument("--hash-cache", metavar="SQLITE_FILE", help="Override default hash cache location")
+    cache_options.add_argument("--no-hash-cache", action="store_true", help="Disable persistent cache (no cache writes)")
+    parser.add_argument("--hash-workers", type=int, default=1, help="Parallel hash pairs (default 1; try 4)")
+    parser.add_argument("--confirm-hash-over", type=float, metavar="GIB", help="Ask before total planned hash reads exceed GIB (before cache hits)")
+    parser.add_argument("--compare", choices=["metadata","size-only"], default="metadata")
+    parser.add_argument("--fix-mtime-only", action="store_true", help="Only fix timestamps of hash-identical files; requires --fix-mtime left/right/newer; enables hashing")
+    parser.add_argument("--allow-shrink", action="store_true", help="Allow a smaller source to overwrite a larger destination (default blocked)")
+    parser.add_argument("--copy-mtime-tolerance", type=float, default=2.0, help="Maximum rounding allowed for copied/fixed mtime (seconds, default 2; independent of comparison tolerance)")
+    for side in ("left", "right"):
+        parser.add_argument(f"--require-{side}-mount", metavar="MOUNTPOINT", help=f"Require this mounted ancestor of the {side} root; abort if not mounted")
     for side in ("left", "right"):
         parser.add_argument(f"--{side}-ssh", metavar="USER@HOST",
                             help=f"Scan and hash the {side} tree on this SSH host")
@@ -1058,8 +1037,29 @@ def main() -> int:
             parser.error(f"--{side}-ssh and --{side}-remote-root must be used together")
         if root and (not root.startswith("/") or host.startswith("-")):
             parser.error("Remote root must be absolute and host must not start with '-'")
+        if root:
+            setattr(args, side + "_remote_root", root.rstrip("/") or "/")
     if args.apply and (args.left_ssh or args.right_ssh) and not args.trust_remote_mapping:
         parser.error("--apply with SSH requires --trust-remote-mapping (verify mount and remote root are identical)")
+    if args.fix_mtime_only:
+        if args.fix_mtime == "none" or args.delete:
+            parser.error("--fix-mtime-only requires --fix-mtime left/right/newer and forbids --delete")
+        args.hash_on_conflict = True
+        args.sync = args.sync or "union"
+    if args.compare == "size-only" and (args.hash_on_conflict or args.fix_mtime != "none"):
+        parser.error("--compare size-only is incompatible with hashing and mtime repair")
+    if not 1 <= args.hash_workers <= 64:
+        parser.error("--hash-workers must be in 1..64")
+    for name in ("confirm_hash_over", "copy_mtime_tolerance"):
+        value = getattr(args,name)
+        if value is not None and not 0 <= value < float("inf"):
+            parser.error(f"--{name.replace('_','-')} must be finite and non-negative")
+    if args.apply and not args.sync:
+        parser.error("--apply requires --sync or --fix-mtime-only")
+    if args.apply and args.follow_symlinks:
+        parser.error("--apply with --follow-symlinks is unsafe; use without --follow-symlinks")
+    if args.delete and (not args.sync or args.max_depth is not None):
+        parser.error("--delete requires full-depth directional sync")
     if args.hash_cache and not args.hash_on_conflict:
         parser.error("--hash-cache requires --hash-on-conflict")
     try:
@@ -1100,15 +1100,44 @@ def run(args, progress, stack) -> int:
         print(f"Error: not a directory: {right}", file=sys.stderr)
         return 2
 
+    if left == right or left in right.parents or right in left.parents or os.path.samefile(left,right):
+        raise ValueError("Compared roots must be different and must not contain one another")
+    if args.apply and (left == Path("/") or right == Path("/")):
+        raise ValueError("Refusing --apply to filesystem root /")
+    roots = {"left": left, "right": right}
+    root_identities = {side: (st.st_dev, st.st_ino) for side, root in roots.items() for st in [root.stat()]}
+    required_mounts = {}
+    for side, root in roots.items():
+        requested = getattr(args, "require_"+side+"_mount")
+        if requested:
+            mount = Path(requested).resolve(strict=True)
+            if not (mount == root or mount in root.parents) or not os.path.ismount(mount):
+                raise ValueError(f"Required {side} mount is absent or not an ancestor: {mount}")
+            required_mounts[side] = mount
+    def verify_roots():
+        for side, root in roots.items():
+            st = root.stat()
+            if (st.st_dev,st.st_ino) != root_identities[side] or root.resolve(strict=True) != root:
+                raise OSError(f"Root changed or mount disappeared: {root}")
+            if side in required_mounts and not os.path.ismount(required_mounts[side]):
+                raise OSError(f"Required mount disappeared: {required_mounts[side]}")
+    if not args.quiet:
+        eprint(f"LEFT  contents: {left}")
+        eprint(f"RIGHT contents: {right}")
+        eprint("Root mapping: LEFT/relative/path <-> RIGHT/relative/path (trailing slash ignored)")
+        if args.compare == "size-only":
+            eprint("WARNING: size-only cannot detect changed content of equal size")
     if args.sync and not args.quiet:
         eprint("Mode: APPLY" if args.apply else "Mode: DRY-RUN (no synchronization writes)", flush=True)
     cache = None
-    if args.hash_cache:
-        cache_path = Path(args.hash_cache).expanduser().resolve()
+    if args.hash_on_conflict and not args.no_hash_cache:
+        default_dir = Path(os.environ.get("XDG_CACHE_HOME") or Path.home()/".cache") / "diff_sync_dirs"
+        cache_path = Path(args.hash_cache or default_dir/"hashes.sqlite").expanduser().resolve()
         if any(cache_path == root or root in cache_path.parents for root in (left, right)):
             raise ValueError("Hash cache must be outside both compared trees")
         if not args.quiet:
             eprint(f"Hash cache (local writes enabled): {cache_path}", flush=True)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache = stack.enter_context(HashCache(cache_path))
     left_remote = right_remote = None
     for side in ("left", "right"):
@@ -1142,8 +1171,7 @@ def run(args, progress, stack) -> int:
     progress.finish()
 
     file_conflicts, equal_hash_mtime_diff = analyze_common_files(
-        left, right, left_entries, right_entries, args.mtime_tolerance,
-        args.hash_on_conflict, args.hash_alg, args.verbose, args.quiet, progress,
+        left, right, left_entries, right_entries, args, progress,
         cache, left_remote, right_remote)
 
     if (args.summary or args.summary_only or args.sync) and not args.quiet:
@@ -1155,6 +1183,8 @@ def run(args, progress, stack) -> int:
         print(f"Only on right: {len(only_right)}")
         print(f"Type changes:  {len(type_diff)}")
         print(f"Changed files: {len(file_conflicts)}")
+        if args.compare == "size-only":
+            print("Comparison: size only (equal size does not prove equal content)")
         print(f"Same hash, different mtime: {len(equal_hash_mtime_diff)}")
 
     if args.summary_only and not args.sync:
@@ -1186,149 +1216,58 @@ def run(args, progress, stack) -> int:
 
         return 0
 
-    counters = Counters()
-    dry_run = not args.apply
-
+    if type_diff:
+        for rel,lkind,rkind in type_diff:
+            eprint(f"WARNING type conflict (including descendants blocked): {rel!r}: {lkind} vs {rkind}")
+    verify_roots()
+    remotes = {"left": bool(left_remote), "right": bool(right_remote)}
+    ops = build_plan(args,only_left,only_right,file_conflicts,equal_hash_mtime_diff,type_diff)
+    counts = Counter(op.action for op in ops)
+    transfer = Counter()
+    for op in ops:
+        if op.action in ("COPY","UPDATE") and op.src.kind == "file":
+            transfer[op.dst_side] += op.src.size
+        if "SHRINK BLOCKED" in op.reason:
+            eprint(f"WARNING {op.rel!r}: {op.reason}")
+        elif op.action == "UPDATE" and op.dst.size > op.src.size:
+            eprint(f"WARNING shrinking {op.rel!r}: {op.dst.size} -> {op.src.size} bytes (explicitly allowed)")
     if not args.quiet:
-        print()
-        if dry_run:
-            print("SYNC DRY-RUN: no changes will be made. Add --apply to perform changes.")
-        else:
-            print("SYNC APPLY: changes will be performed.")
-
-    if type_diff and not args.quiet:
-        print()
-        print("WARNING: some relative paths have different types.")
-        print("These entries will not be synchronized automatically:")
-        for rel, lkind, rkind in type_diff:
-            print(f"  {rel}: left={lkind} right={rkind}")
-
-    operation_total = len(file_conflicts)
-    if args.sync in ("union", "left-to-right") or (args.sync == "right-to-left" and args.delete):
-        operation_total += len(only_left)
-    if args.sync in ("union", "right-to-left") or (args.sync == "left-to-right" and args.delete):
-        operation_total += len(only_right)
-    if args.fix_mtime != "none":
-        operation_total += len(equal_hash_mtime_diff)
-    progress.begin("Apply operations" if args.apply else "Plan operations", operation_total)
-    try:
-        if args.sync == "union":
-            if not args.quiet:
-                print()
-                print("Mode: union")
-                print("Missing entries are copied both ways; changed files use the selected conflict policy.")
-
-            for entry in progress.items(sort_for_copy(only_left)):
-                copy_entry(left, right, entry, dry_run, args.verbose, args.quiet, counters)
-
-            for entry in progress.items(sort_for_copy(only_right)):
-                copy_entry(right, left, entry, dry_run, args.verbose, args.quiet, counters)
-
-            if args.fix_mtime != "none":
-                for item in progress.items(equal_hash_mtime_diff):
-                    touch_equal_hash_mtime(
-                        item,
-                        left,
-                        right,
-                        args.fix_mtime,
-                        dry_run,
-                        args.verbose,
-                        args.quiet,
-                        counters,
-                    )
-
-            handle_union_conflicts(
-                file_conflicts,
-                left,
-                right,
-                args.apply,
-                args.verbose,
-                args.quiet,
-                args.conflict_policy,
-                args.mtime_tolerance,
-                args.no_prompt,
-                counters,
-                progress,
-            )
-
-        elif args.sync == "left-to-right":
-            if not args.quiet:
-                print()
-                print("Mode: left-to-right")
-                print(f"Source:      {left}")
-                print(f"Destination: {right}")
-
-            for entry in progress.items(sort_for_copy(only_left)):
-                copy_entry(left, right, entry, dry_run, args.verbose, args.quiet, counters)
-
-            if args.fix_mtime != "none":
-                for item in progress.items(equal_hash_mtime_diff):
-                    touch_equal_hash_mtime(item, left, right, "left", dry_run, args.verbose, args.quiet, counters)
-
-            handle_directional_conflicts(
-                file_conflicts,
-                left,
-                right,
-                "left",
-                args.apply,
-                args.verbose,
-                args.quiet,
-                counters,
-                progress,
-            )
-
-            if args.delete:
-                for entry in progress.items(sort_for_delete(only_right)):
-                    remove_entry(right, entry, dry_run, args.verbose, args.quiet, counters)
-
-        elif args.sync == "right-to-left":
-            if not args.quiet:
-                print()
-                print("Mode: right-to-left")
-                print(f"Source:      {right}")
-                print(f"Destination: {left}")
-
-            for entry in progress.items(sort_for_copy(only_right)):
-                copy_entry(right, left, entry, dry_run, args.verbose, args.quiet, counters)
-
-            if args.fix_mtime != "none":
-                for item in progress.items(equal_hash_mtime_diff):
-                    touch_equal_hash_mtime(item, left, right, "right", dry_run, args.verbose, args.quiet, counters)
-
-            handle_directional_conflicts(
-                file_conflicts,
-                right,
-                left,
-                "right",
-                args.apply,
-                args.verbose,
-                args.quiet,
-                counters,
-                progress,
-            )
-
-            if args.delete:
-                for entry in progress.items(sort_for_delete(only_left)):
-                    remove_entry(left, entry, dry_run, args.verbose, args.quiet, counters)
-
-    except KeyboardInterrupt:
-        eprint()
-        eprint("Interrupted by user.")
-        return 130
-
+        print("\nOperation plan (" + ("APPLY" if args.apply else "DRY-RUN") + ")",flush=True)
+        for action in ("COPY","UPDATE","TOUCH","DELETE","SKIP","ASK"):
+            print(f"  {action}: {counts[action]:,}")
+        print(f"  File bytes LEFT -> RIGHT: {transfer['right']:,} ({human_bytes(transfer['right'])})")
+        print(f"  File bytes RIGHT -> LEFT: {transfer['left']:,} ({human_bytes(transfer['left'])})",flush=True)
+    progress.begin("Apply operations" if args.apply else "Plan operations",len(ops))
+    executed = Counter()
+    conflict_by_rel = {c.rel:c for c in file_conflicts}
+    if args.fix_mtime_only and not args.quiet:
+        print(f"Mtime-only mode: no copies, updates or deletes; {len(file_conflicts):,} content/size conflicts left untouched.")
+    for op in progress.items(ops):
+        if not args.quiet and (not args.apply or args.verbose or op.action in ("SKIP","ASK")):
+            if op.rel in conflict_by_rel and op.action in ("UPDATE","SKIP","ASK"):
+                c = conflict_by_rel[op.rel]
+                print(f"CONFLICT {c.rel}")
+                print(f"  LEFT  size={fmt_size(c.left.size)} mtime={fmt_mtime(c.left.mtime_ns)}")
+                print(f"  RIGHT size={fmt_size(c.right.size)} mtime={fmt_mtime(c.right.mtime_ns)}")
+            print_operation(op,roots,not args.apply)
+        if args.apply:
+            try:
+                if op.action not in ("SKIP","ASK"):
+                    verify_roots()
+                execute_operation(op,roots,remotes,args)
+            except OSError as exc:
+                eprint(f"ERROR during {op.action} {op.rel!r}: {exc}; stopping (earlier operations may have completed)")
+                if not args.quiet: print(f"Completed before error: {dict(executed)}",flush=True)
+                return 1
+            executed[op.action] += 1
     progress.finish()
     if not args.quiet:
-        print()
-        print("Operation result")
-        print("----------------")
-        print(f"Copied:         {counters.copied}")
-        print(f"Updated:        {counters.updated}")
-        print(f"Deleted:        {counters.deleted}")
-        print(f"Mtime fixed:    {counters.touched}")
-        print(f"Skipped:        {counters.skipped}")
-        print(f"Errors:         {counters.errors}")
-
-    return 1 if counters.errors else 0
+        print("\nOperation result" if args.apply else "\nDry-run result (planned, not executed)")
+        totals = executed if args.apply else counts
+        for action,label in (("COPY","Copied"),("UPDATE","Updated"),("DELETE","Deleted"),("TOUCH","Mtime fixed"),("SKIP","Skipped"),("ASK","Would ask")):
+            print(f"{label if args.apply else 'Planned '+action.lower()}: {totals[action]:,}")
+        print("Errors: 0")
+    return 0
 
 
 if __name__ == "__main__":
