@@ -10,12 +10,22 @@ optionally hash equal-sized files to verify their contents, and resolve conflict
 according to a selected policy.
 
 Default behavior is safe: synchronization runs in dry-run mode unless --apply is
-provided.
+provided. Optional SSH scanning/hashing and persistent hash cache; progress is
+reported to stderr. Cache writes are explicitly opt-in, even during dry-run.
 """
 
 import argparse
 import fnmatch
 import hashlib
+import inspect
+import json
+import shlex
+import sqlite3
+import stat
+import subprocess
+import threading
+import time
+from contextlib import ExitStack
 import os
 import shutil
 import sys
@@ -31,6 +41,7 @@ class Entry:
     kind: str
     size: Optional[int]
     mtime_ns: Optional[int]
+    signature: Optional[Tuple[int, ...]] = None
 
 
 @dataclass
@@ -71,110 +82,157 @@ def out(quiet: bool, *args, **kwargs) -> None:
 
 
 def should_ignore(rel: str, patterns: List[str]) -> bool:
-    """Return True when a relative path matches one of the ignore patterns."""
-    name = Path(rel).name
-
-    for pattern in patterns:
-        if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(name, pattern):
-            return True
-
-    return False
+    name = rel.rsplit("/", 1)[-1]
+    return any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(name, p) for p in patterns)
 
 
-def kind_of(path: Path, follow_symlinks: bool) -> str:
-    """Classify a path as file, dir, link, other, or error."""
+def stat_signature(st):
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino)
+
+
+def iter_scan(root, ignore, max_depth, follow_symlinks, on_path):
+    """One DirEntry.stat per entry; depth-first traversal without Python recursion."""
+    root_st = os.stat(root)
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise NotADirectoryError(os.fspath(root))
+    if max_depth == 0:
+        return
+    seen = {(root_st.st_dev, root_st.st_ino)} if follow_symlinks else set()
+    on_path(".")
+    stack = [(os.scandir(root), "", 0)]
     try:
-        if path.is_symlink() and not follow_symlinks:
-            return "link"
-        if path.is_dir():
-            return "dir"
-        if path.is_file():
-            return "file"
-        return "other"
-    except OSError:
-        return "error"
+        while stack:
+            entries, prefix, depth = stack[-1]
+            item = next(entries, None)
+            if item is None:
+                entries.close()
+                stack.pop()
+                continue
+            rel = prefix + "/" + item.name if prefix else item.name
+            if should_ignore(rel, ignore):
+                continue
+            on_path(rel)
+            try:
+                st = item.stat(follow_symlinks=follow_symlinks)
+            except FileNotFoundError:
+                # Preserve dangling links when following; do not silently ignore
+                # disappearing ordinary entries and plan false copies/deletions.
+                if follow_symlinks and item.is_symlink():
+                    yield (rel, "other", None, None, None)
+                    continue
+                raise
+            mode = st.st_mode
+            if stat.S_ISLNK(mode):
+                kind = "link"
+            elif stat.S_ISDIR(mode):
+                kind = "dir"
+            elif stat.S_ISREG(mode):
+                kind = "file"
+            else:
+                kind = "other"
+            yield (rel, kind, st.st_size if kind == "file" else None,
+                   st.st_mtime_ns, stat_signature(st) if kind == "file" else None)
+            if kind == "dir" and (max_depth is None or depth + 1 < max_depth):
+                if follow_symlinks:
+                    ident = (st.st_dev, st.st_ino)
+                    if ident in seen:
+                        continue
+                    seen.add(ident)
+                stack.append((os.scandir(item.path), rel, depth + 1))
+    finally:
+        for entries, _, _ in stack:
+            entries.close()
 
 
-def stat_for_entry(path: Path, kind: str, follow_symlinks: bool) -> Tuple[Optional[int], Optional[int]]:
-    """Return file size and modification time in nanoseconds when available."""
-    try:
-        st = path.stat() if follow_symlinks else path.lstat()
-    except OSError:
-        return None, None
-
-    size = st.st_size if kind == "file" else None
-    return size, st.st_mtime_ns
+def human_bytes(n):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if abs(n) < 1024 or unit == "PiB":
+            return f"{n:.1f} {unit}"
+        n /= 1024
 
 
-def scan_tree(
-    root: Path,
-    ignore: List[str],
-    max_depth: Optional[int],
-    follow_symlinks: bool,
-    quiet: bool,
-) -> Dict[str, Entry]:
-    """Scan a directory tree and return entries indexed by relative path."""
-    result: Dict[str, Entry] = {}
-    seen_dirs: set[Tuple[int, int]] = set()
+class Progress:
+    """Periodic stderr heartbeat, also while an I/O call is blocked."""
+    def __init__(self, interval, quiet):
+        self.enabled = not quiet and interval > 0
+        self.interval = interval
+        self.stop_event = threading.Event()
+        self.started = self.phase_started = time.monotonic()
+        self.phase = "Startup"
+        self.current = ""
+        self.count = 0
+        self.total = None
+        self.hash_stats = None
+        self.thread = None
 
-    def mark_seen_dir(path: Path) -> bool:
-        # Track visited directories by device and inode to avoid symlink loops.
-        try:
-            st = path.stat()
-        except OSError:
-            return False
+    def __enter__(self):
+        if self.enabled:
+            self.thread = threading.Thread(target=self._heartbeat, daemon=True)
+            self.thread.start()
+        return self
 
-        ident = (st.st_dev, st.st_ino)
-        if ident in seen_dirs:
-            return False
+    def __exit__(self, *exc):
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join()
 
-        seen_dirs.add(ident)
-        return True
+    def _heartbeat(self):
+        while not self.stop_event.wait(self.interval):
+            self.report()
 
-    def walk(current: Path, parts: List[str]) -> None:
-        # Following directory symlinks can create cycles; guard against them.
-        if follow_symlinks and not mark_seen_dir(current):
+    def report(self, extra=""):
+        if not self.enabled:
             return
+        elapsed = max(time.monotonic() - self.phase_started, 0.001)
+        count, total = self.count, self.total
+        msg = f"[+{time.monotonic()-self.started:.1f}s] {self.phase}: {count:,}"
+        if total is not None:
+            msg += f"/{total:,}" + (f" ({count/total:.1%})" if total else "")
+        msg += f" | {elapsed:.1f}s | {count/elapsed:.1f} items/s"
+        if self.hash_stats is not None:
+            read, cached, planned, hits = self.hash_stats
+            msg += (f" | read {human_bytes(read)} | cache {hits:,} hits / {human_bytes(cached)}"
+                    f" | covered {human_bytes(read+cached)} / {human_bytes(planned)}"
+                    f" | read rate {human_bytes(read/elapsed)}/s")
+            if read + cached and read + cached < planned:
+                msg += f" | ETA ~{(planned-read-cached)*elapsed/(read+cached):.0f}s"
+        if self.current:
+            msg += " | " + repr(self.current)
+        if extra:
+            msg += " | " + extra
+        print(msg, file=sys.stderr, flush=True)
 
-        try:
-            with os.scandir(current) as it:
-                for item in it:
-                    item_path = Path(item.path)
-                    rel_parts = parts + [item.name]
-                    depth = len(rel_parts)
+    def begin(self, phase, total=None):
+        self.phase, self.total = phase, total
+        self.count, self.current, self.hash_stats = 0, "", None
+        self.phase_started = time.monotonic()
+        self.report("START")
 
-                    if max_depth is not None and depth > max_depth:
-                        continue
+    def finish(self):
+        self.report("DONE")
 
-                    rel = "/".join(rel_parts)
+    def items(self, iterable):
+        for item in iterable:
+            self.current = getattr(item, "rel", "")
+            yield item
+            self.count += 1
 
-                    if should_ignore(rel, ignore):
-                        continue
 
-                    kind = kind_of(item_path, follow_symlinks)
-                    size, mtime_ns = stat_for_entry(item_path, kind, follow_symlinks)
-
-                    result[rel] = Entry(
-                        rel=rel,
-                        kind=kind,
-                        size=size,
-                        mtime_ns=mtime_ns,
-                    )
-
-                    if kind == "dir" and (max_depth is None or depth < max_depth):
-                        walk(item_path, rel_parts)
-
-        except PermissionError:
-            if not quiet:
-                eprint(f"Permission denied: {current}")
-        except FileNotFoundError:
-            if not quiet:
-                eprint(f"Not found: {current}")
-        except OSError as exc:
-            if not quiet:
-                eprint(f"Error while reading {current}: {exc}")
-
-    walk(root, [])
+def scan_tree(root, ignore, max_depth, follow_symlinks, progress, remote=None):
+    result = {}
+    def on_path(path):
+        progress.current = path
+    if remote:
+        rows = remote.scan(ignore, max_depth, follow_symlinks, on_path)
+    else:
+        rows = iter_scan(root, ignore, max_depth, follow_symlinks, on_path)
+    for rel, kind, size, mtime_ns, signature in rows:
+        if not rel or rel.startswith("/") or any(p in ("", ".", "..") for p in rel.split("/")):
+            raise OSError(f"Invalid relative path: {rel!r}")
+        result[rel] = Entry(rel, kind, size, mtime_ns,
+                            tuple(signature) if signature is not None else None)
+        progress.count += 1
+        progress.current = rel
     return result
 
 
@@ -204,18 +262,185 @@ def same_file_metadata(left: Entry, right: Entry, tolerance_seconds: float) -> b
     return abs(left.mtime_ns - right.mtime_ns) <= tolerance_ns
 
 
-def hash_file(path: Path, algorithm: str, chunk_size: int = 1024 * 1024) -> str:
-    """Hash a file using streaming reads to avoid loading large files in memory."""
+def hash_file(path, algorithm, expected, on_bytes, chunk_size=1024*1024):
+    """Check snapshot metadata before/after hashing to detect concurrent changes."""
     h = hashlib.new(algorithm)
-
-    with path.open("rb") as f:
+    with open(path, "rb") as f:
+        before = stat_signature(os.fstat(f.fileno()))
+        if expected is not None and before != tuple(expected):
+            raise OSError(f"File changed since scan: {path!r}")
         while True:
             chunk = f.read(chunk_size)
             if not chunk:
                 break
             h.update(chunk)
-
+            on_bytes(len(chunk))
+        if stat_signature(os.fstat(f.fileno())) != before:
+            raise OSError(f"File changed during hashing: {path!r}")
     return h.hexdigest()
+
+
+def remote_worker():
+    """Executed on the SSH server; JSON-lines protocol, no writes to the NAS."""
+    def emit(*values):
+        print(json.dumps(values, ensure_ascii=True), flush=True)
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+            op, root = request[:2]
+            if op == "scan":
+                ignore, depth, follow = request[2:]
+                last = [0.0]
+                batch = []
+                def flush_batch():
+                    if batch:
+                        emit("entries", batch)
+                        batch.clear()
+                def on_path(path):
+                    now = time.monotonic()
+                    if now - last[0] >= 1:
+                        flush_batch()
+                        emit("path", path)
+                        last[0] = now
+                for row in iter_scan(root, ignore, depth, follow, on_path):
+                    batch.append(row)
+                    if len(batch) >= 256:
+                        flush_batch()
+                flush_batch()
+                emit("done")
+            elif op == "hash":
+                rel, alg, expected = request[2:]
+                if any(p in ("", ".", "..") for p in rel.split("/")):
+                    raise ValueError("Invalid relative path")
+                pending = [0]
+                last = [time.monotonic()]
+                def on_bytes(n):
+                    pending[0] += n
+                    now = time.monotonic()
+                    if now - last[0] >= 1:
+                        emit("bytes", pending[0])
+                        pending[0] = 0
+                        last[0] = now
+                digest = hash_file(os.path.join(root, rel), alg, expected, on_bytes)
+                if pending[0]:
+                    emit("bytes", pending[0])
+                emit("digest", digest)
+            else:
+                raise ValueError("Unknown operation")
+        except Exception as exc:
+            emit("error", str(exc))
+
+
+class Remote:
+    def __init__(self, host, root, python):
+        self.host, self.root = host, root
+        code = "import os, sys, json, time, stat, fnmatch, hashlib\nfrom typing import List\n"
+        code += "\n".join(inspect.getsource(f) for f in
+                          (should_ignore, stat_signature, iter_scan, hash_file, remote_worker))
+        code += "\nremote_worker()\n"
+        command = shlex.join([python, "-u", "-c", code])
+        self.proc = subprocess.Popen(
+            ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+             "--", host, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, encoding="ascii", bufsize=1)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.proc.stdin:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        if self.proc.stdout:
+            self.proc.stdout.close()
+
+    def request(self, *args):
+        try:
+            self.proc.stdin.write(json.dumps(args, ensure_ascii=True) + "\n")
+            self.proc.stdin.flush()
+        except OSError as exc:
+            raise OSError(f"SSH {self.host}: {exc}") from exc
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise OSError(f"SSH {self.host}: connection closed unexpectedly")
+            try:
+                msg = json.loads(line)
+            except ValueError as exc:
+                raise OSError(f"SSH {self.host}: invalid protocol response") from exc
+            if msg[0] == "error":
+                raise OSError(f"SSH {self.host}: {msg[1]}")
+            yield msg
+            if msg[0] in ("done", "digest"):
+                return
+
+    def scan(self, ignore, depth, follow, on_path):
+        for msg in self.request("scan", self.root, ignore, depth, follow):
+            if msg[0] == "entries":
+                yield from msg[1]
+            elif msg[0] == "path":
+                on_path(msg[1])
+            elif msg[0] != "done":
+                raise OSError("Unexpected SSH scan response")
+
+    def hash(self, entry, alg, on_bytes):
+        for msg in self.request("hash", self.root, entry.rel, alg, entry.signature):
+            if msg[0] == "bytes":
+                on_bytes(msg[1])
+            elif msg[0] == "digest":
+                return msg[1]
+            else:
+                raise OSError("Unexpected SSH hash response")
+        raise OSError("No SSH digest received")
+
+
+class HashCache:
+    """Explicitly enabled SQLite cache; keyed by path and full stat signature."""
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, timeout=30)
+        self.db.execute("CREATE TABLE IF NOT EXISTS hashes_v1 ("
+                        "identity TEXT NOT NULL, rel TEXT NOT NULL, alg TEXT NOT NULL, "
+                        "signature TEXT NOT NULL, digest TEXT NOT NULL, "
+                        "PRIMARY KEY(identity, rel, alg))")
+        self.db.commit()
+        self.pending = 0
+        self.last_commit = time.monotonic()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.db.commit()
+        finally:
+            self.db.close()
+
+    def get(self, identity, entry, alg):
+        row = self.db.execute("SELECT digest FROM hashes_v1 WHERE identity=? AND rel=? "
+                              "AND alg=? AND signature=?",
+                              (identity, json.dumps(entry.rel), alg, json.dumps(entry.signature))).fetchone()
+        return row[0] if row else None
+
+    def put(self, identity, entry, alg, digest):
+        self.db.execute("INSERT OR REPLACE INTO hashes_v1 VALUES (?,?,?,?,?)",
+                        (identity, json.dumps(entry.rel), alg, json.dumps(entry.signature), digest))
+        self.pending += 1
+        if self.pending >= 100 or time.monotonic() - self.last_commit >= 5:
+            self.db.commit()
+            self.pending = 0
+            self.last_commit = time.monotonic()
 
 
 def propose_bigger_newer(left: Entry, right: Entry, tolerance_seconds: float) -> Tuple[Optional[str], str]:
@@ -287,98 +512,74 @@ def decide_by_policy(conflict: FileConflict, policy: str, tolerance_seconds: flo
     return "ask"
 
 
-def analyze_common_files(
-    left_root: Path,
-    right_root: Path,
-    left_entries: Dict[str, Entry],
-    right_entries: Dict[str, Entry],
-    tolerance_seconds: float,
-    hash_on_conflict: bool,
-    hash_alg: str,
-    verbose: bool,
-    quiet: bool,
-) -> Tuple[List[FileConflict], List[EqualHashMtimeDiff]]:
-    """
-    Analyze files that exist on both sides.
-
-    Files with matching metadata are considered equal. If metadata differs and
-    --hash-on-conflict is enabled for equal-sized files, content hashes are used
-    to avoid unnecessary overwrites caused by timestamp quirks.
-    """
-    conflicts: List[FileConflict] = []
-    equal_hash_mtime_diff: List[EqualHashMtimeDiff] = []
-
-    for rel in sorted(set(left_entries) & set(right_entries)):
-        left = left_entries[rel]
-        right = right_entries[rel]
-
+def analyze_common_files(left_root, right_root, left_entries, right_entries,
+                         tolerance_seconds, hash_on_conflict, hash_alg, verbose,
+                         quiet, progress, cache=None, left_remote=None, right_remote=None):
+    conflicts = []
+    equal_hash_mtime_diff = []
+    candidates = []
+    common = sorted(left_entries.keys() & right_entries.keys())
+    progress.begin("Compare metadata", len(common))
+    for rel in common:
+        progress.current = rel
+        progress.count += 1
+        left, right = left_entries[rel], right_entries[rel]
         if left.kind != "file" or right.kind != "file":
             continue
-
         if same_file_metadata(left, right, tolerance_seconds):
             continue
-
         if hash_on_conflict and left.size is not None and left.size == right.size:
-            left_path = left_root / rel
-            right_path = right_root / rel
+            candidates.append((rel, left, right))
+        else:
+            proposal, reason = propose_bigger_newer(left, right, tolerance_seconds)
+            conflicts.append(FileConflict(rel, left, right, proposal, reason))
+    progress.finish()
 
+    planned = sum(2 * left.size for _, left, _ in candidates)
+    if hash_on_conflict and not quiet and progress.enabled:
+        eprint(f"Hash candidates: {len(candidates):,} pairs; up to {human_bytes(planned)} total reads "
+               f"({human_bytes(planned//2)} per side, before cache hits).", flush=True)
+    progress.begin("Hash verification", len(candidates))
+    stats = [0, 0, planned, 0]  # bytes read, bytes cached, target bytes, cache hits
+    progress.hash_stats = tuple(stats)
+
+    def on_bytes(n):
+        stats[0] += n
+        progress.hash_stats = tuple(stats)
+
+    def digest(root, entry, remote, side):
+        progress.current = f"{side}: {entry.rel}"
+        identity = json.dumps(["ssh", remote.host, remote.root] if remote else ["local", str(root)])
+        if cache is not None and entry.signature is not None:
+            value = cache.get(identity, entry, hash_alg)
+            if value is not None:
+                stats[1] += entry.size
+                stats[3] += 1
+                progress.hash_stats = tuple(stats)
+                return value
+        if remote:
+            value = remote.hash(entry, hash_alg, on_bytes)
+        else:
+            value = hash_file(root / entry.rel, hash_alg, entry.signature, on_bytes)
+        if cache is not None and entry.signature is not None:
+            cache.put(identity, entry, hash_alg, value)
+        return value
+
+    for rel, left, right in candidates:
+        if verbose and not quiet:
+            print(f"HASH {rel}", flush=True)
+        # Do not silently turn an I/O/hash failure into a sync overwrite.
+        left_hash = digest(left_root, left, left_remote, "LEFT")
+        right_hash = digest(right_root, right, right_remote, "RIGHT")
+        if left_hash == right_hash:
+            equal_hash_mtime_diff.append(EqualHashMtimeDiff(rel, left, right, left_hash, hash_alg))
             if verbose and not quiet:
-                print(f"HASH {rel}", flush=True)
-
-            try:
-                left_hash = hash_file(left_path, hash_alg)
-                right_hash = hash_file(right_path, hash_alg)
-            except OSError as exc:
-                conflicts.append(
-                    FileConflict(
-                        rel=rel,
-                        left=left,
-                        right=right,
-                        proposal=None,
-                        reason=f"hash could not be calculated: {exc}",
-                    )
-                )
-                continue
-
-            if left_hash == right_hash:
-                equal_hash_mtime_diff.append(
-                    EqualHashMtimeDiff(
-                        rel=rel,
-                        left=left,
-                        right=right,
-                        hash_value=left_hash,
-                        hash_alg=hash_alg,
-                    )
-                )
-
-                if verbose and not quiet:
-                    print(f"HASH OK {rel}: same content, different modification time", flush=True)
-
-                continue
-
-            conflicts.append(
-                FileConflict(
-                    rel=rel,
-                    left=left,
-                    right=right,
-                    proposal=None,
-                    reason=f"same size but different {hash_alg} hash",
-                )
-            )
-            continue
-
-        proposal, reason = propose_bigger_newer(left, right, tolerance_seconds)
-
-        conflicts.append(
-            FileConflict(
-                rel=rel,
-                left=left,
-                right=right,
-                proposal=proposal,
-                reason=reason,
-            )
-        )
-
+                print(f"HASH OK {rel}: same content, different modification time", flush=True)
+        else:
+            conflicts.append(FileConflict(rel, left, right, None, f"same size but different {hash_alg} hash"))
+        progress.count += 1
+    progress.finish()
+    conflicts.sort(key=lambda c: c.rel)
     return conflicts, equal_hash_mtime_diff
 
 
@@ -664,11 +865,12 @@ def handle_union_conflicts(
     mtime_tolerance: float,
     no_prompt: bool,
     counters: Counters,
+    progress: Progress,
 ) -> None:
     """Resolve conflicts in union mode using the selected policy."""
     dry_run = not apply
 
-    for conflict in conflicts:
+    for conflict in progress.items(conflicts):
         if dry_run:
             if not quiet:
                 print()
@@ -715,11 +917,12 @@ def handle_directional_conflicts(
     verbose: bool,
     quiet: bool,
     counters: Counters,
+    progress: Progress,
 ) -> None:
     """In directional sync, source always overwrites destination conflicts."""
     dry_run = not apply
 
-    for conflict in conflicts:
+    for conflict in progress.items(conflicts):
         entry = conflict.left if source_side == "left" else conflict.right
         copy_entry(src_root, dst_root, entry, dry_run, verbose, quiet, counters, label="UPDATE")
 
@@ -822,12 +1025,55 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not ask interactively; unresolved conflicts are skipped",
     )
 
+    parser.add_argument("--progress-interval", type=float, default=5.0,
+                        help="Progress interval in seconds on stderr (0 disables it)")
+    parser.add_argument("--no-progress", action="store_true", help="Disable progress messages")
+    parser.add_argument("--hash-cache", metavar="SQLITE_FILE",
+                        help="Optional persistent hash cache outside both trees (also written in dry-run)")
+    for side in ("left", "right"):
+        parser.add_argument(f"--{side}-ssh", metavar="USER@HOST",
+                            help=f"Scan and hash the {side} tree on this SSH host")
+        parser.add_argument(f"--{side}-remote-root", metavar="PATH",
+                            help=f"Absolute server path corresponding to the {side} mount")
+    parser.add_argument("--remote-python", default="python3",
+                        help="Python 3 executable on SSH server (default python3)")
+    parser.add_argument("--trust-remote-mapping", action="store_true",
+                        help="Allow --apply with SSH metadata; confirms both paths refer to the same tree")
+
     return parser
 
 
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if not (0 <= args.progress_interval < float("inf")):
+        parser.error("--progress-interval must be finite and non-negative")
+    if not (0 <= args.mtime_tolerance < float("inf")):
+        parser.error("--mtime-tolerance must be finite and non-negative")
+    if args.max_depth is not None and args.max_depth < 0:
+        parser.error("--max-depth must be non-negative")
+    for side in ("left", "right"):
+        host, root = getattr(args, side + "_ssh"), getattr(args, side + "_remote_root")
+        if bool(host) != bool(root):
+            parser.error(f"--{side}-ssh and --{side}-remote-root must be used together")
+        if root and (not root.startswith("/") or host.startswith("-")):
+            parser.error("Remote root must be absolute and host must not start with '-'")
+    if args.apply and (args.left_ssh or args.right_ssh) and not args.trust_remote_mapping:
+        parser.error("--apply with SSH requires --trust-remote-mapping (verify mount and remote root are identical)")
+    if args.hash_cache and not args.hash_on_conflict:
+        parser.error("--hash-cache requires --hash-on-conflict")
+    try:
+        with Progress(0 if args.no_progress else args.progress_interval, args.quiet) as progress, ExitStack() as stack:
+            return run(args, progress, stack)
+    except KeyboardInterrupt:
+        eprint("Interrupted by user.")
+        return 130
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        eprint(f"ERROR: {exc}")
+        return 1
+
+
+def run(args, progress, stack) -> int:
 
     if args.auto_resolve and args.conflict_policy == "ask":
         args.conflict_policy = "bigger-newer"
@@ -854,34 +1100,51 @@ def main() -> int:
         print(f"Error: not a directory: {right}", file=sys.stderr)
         return 2
 
-    left_entries = scan_tree(left, args.ignore, args.max_depth, args.follow_symlinks, args.quiet)
-    right_entries = scan_tree(right, args.ignore, args.max_depth, args.follow_symlinks, args.quiet)
+    if args.sync and not args.quiet:
+        eprint("Mode: APPLY" if args.apply else "Mode: DRY-RUN (no synchronization writes)", flush=True)
+    cache = None
+    if args.hash_cache:
+        cache_path = Path(args.hash_cache).expanduser().resolve()
+        if any(cache_path == root or root in cache_path.parents for root in (left, right)):
+            raise ValueError("Hash cache must be outside both compared trees")
+        if not args.quiet:
+            eprint(f"Hash cache (local writes enabled): {cache_path}", flush=True)
+        cache = stack.enter_context(HashCache(cache_path))
+    left_remote = right_remote = None
+    for side in ("left", "right"):
+        host, root = getattr(args, side + "_ssh"), getattr(args, side + "_remote_root")
+        if host:
+            if not args.quiet:
+                eprint(f"{side.upper()} SSH mapping: {host}:{root} -> {left if side == 'left' else right}", flush=True)
+            remote = stack.enter_context(Remote(host, root, args.remote_python))
+            if side == "left":
+                left_remote = remote
+            else:
+                right_remote = remote
 
+    progress.begin("Scan LEFT (SSH)" if left_remote else "Scan LEFT")
+    left_entries = scan_tree(left, args.ignore, args.max_depth, args.follow_symlinks, progress, left_remote)
+    progress.finish()
+    progress.begin("Scan RIGHT (SSH)" if right_remote else "Scan RIGHT")
+    right_entries = scan_tree(right, args.ignore, args.max_depth, args.follow_symlinks, progress, right_remote)
+    progress.finish()
+    progress.begin("Index paths")
     left_keys = set(left_entries)
     right_keys = set(right_entries)
-
     only_left = [left_entries[k] for k in sorted(left_keys - right_keys)]
     only_right = [right_entries[k] for k in sorted(right_keys - left_keys)]
-
     type_diff = []
     for rel in sorted(left_keys & right_keys):
-        l = left_entries[rel]
-        r = right_entries[rel]
-
+        l, r = left_entries[rel], right_entries[rel]
         if l.kind != r.kind:
             type_diff.append((rel, l.kind, r.kind))
+        progress.count += 1
+    progress.finish()
 
     file_conflicts, equal_hash_mtime_diff = analyze_common_files(
-        left,
-        right,
-        left_entries,
-        right_entries,
-        args.mtime_tolerance,
-        args.hash_on_conflict,
-        args.hash_alg,
-        args.verbose,
-        args.quiet,
-    )
+        left, right, left_entries, right_entries, args.mtime_tolerance,
+        args.hash_on_conflict, args.hash_alg, args.verbose, args.quiet, progress,
+        cache, left_remote, right_remote)
 
     if (args.summary or args.summary_only or args.sync) and not args.quiet:
         print("Summary")
@@ -940,6 +1203,14 @@ def main() -> int:
         for rel, lkind, rkind in type_diff:
             print(f"  {rel}: left={lkind} right={rkind}")
 
+    operation_total = len(file_conflicts)
+    if args.sync in ("union", "left-to-right") or (args.sync == "right-to-left" and args.delete):
+        operation_total += len(only_left)
+    if args.sync in ("union", "right-to-left") or (args.sync == "left-to-right" and args.delete):
+        operation_total += len(only_right)
+    if args.fix_mtime != "none":
+        operation_total += len(equal_hash_mtime_diff)
+    progress.begin("Apply operations" if args.apply else "Plan operations", operation_total)
     try:
         if args.sync == "union":
             if not args.quiet:
@@ -947,14 +1218,14 @@ def main() -> int:
                 print("Mode: union")
                 print("Missing entries are copied both ways; changed files use the selected conflict policy.")
 
-            for entry in sort_for_copy(only_left):
+            for entry in progress.items(sort_for_copy(only_left)):
                 copy_entry(left, right, entry, dry_run, args.verbose, args.quiet, counters)
 
-            for entry in sort_for_copy(only_right):
+            for entry in progress.items(sort_for_copy(only_right)):
                 copy_entry(right, left, entry, dry_run, args.verbose, args.quiet, counters)
 
             if args.fix_mtime != "none":
-                for item in equal_hash_mtime_diff:
+                for item in progress.items(equal_hash_mtime_diff):
                     touch_equal_hash_mtime(
                         item,
                         left,
@@ -977,6 +1248,7 @@ def main() -> int:
                 args.mtime_tolerance,
                 args.no_prompt,
                 counters,
+                progress,
             )
 
         elif args.sync == "left-to-right":
@@ -986,11 +1258,11 @@ def main() -> int:
                 print(f"Source:      {left}")
                 print(f"Destination: {right}")
 
-            for entry in sort_for_copy(only_left):
+            for entry in progress.items(sort_for_copy(only_left)):
                 copy_entry(left, right, entry, dry_run, args.verbose, args.quiet, counters)
 
             if args.fix_mtime != "none":
-                for item in equal_hash_mtime_diff:
+                for item in progress.items(equal_hash_mtime_diff):
                     touch_equal_hash_mtime(item, left, right, "left", dry_run, args.verbose, args.quiet, counters)
 
             handle_directional_conflicts(
@@ -1002,10 +1274,11 @@ def main() -> int:
                 args.verbose,
                 args.quiet,
                 counters,
+                progress,
             )
 
             if args.delete:
-                for entry in sort_for_delete(only_right):
+                for entry in progress.items(sort_for_delete(only_right)):
                     remove_entry(right, entry, dry_run, args.verbose, args.quiet, counters)
 
         elif args.sync == "right-to-left":
@@ -1015,11 +1288,11 @@ def main() -> int:
                 print(f"Source:      {right}")
                 print(f"Destination: {left}")
 
-            for entry in sort_for_copy(only_right):
+            for entry in progress.items(sort_for_copy(only_right)):
                 copy_entry(right, left, entry, dry_run, args.verbose, args.quiet, counters)
 
             if args.fix_mtime != "none":
-                for item in equal_hash_mtime_diff:
+                for item in progress.items(equal_hash_mtime_diff):
                     touch_equal_hash_mtime(item, left, right, "right", dry_run, args.verbose, args.quiet, counters)
 
             handle_directional_conflicts(
@@ -1031,10 +1304,11 @@ def main() -> int:
                 args.verbose,
                 args.quiet,
                 counters,
+                progress,
             )
 
             if args.delete:
-                for entry in sort_for_delete(only_left):
+                for entry in progress.items(sort_for_delete(only_left)):
                     remove_entry(left, entry, dry_run, args.verbose, args.quiet, counters)
 
     except KeyboardInterrupt:
@@ -1042,6 +1316,7 @@ def main() -> int:
         eprint("Interrupted by user.")
         return 130
 
+    progress.finish()
     if not args.quiet:
         print()
         print("Operation result")
